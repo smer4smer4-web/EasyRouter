@@ -1,0 +1,163 @@
+#!/bin/sh
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+D=/tmp/awg11
+P=/etc/easyui/primary
+U=$(dirname "$0")/profiles.uc
+mkdir -p "$D"
+cd "$D" || exit 1
+profile(){ ucode "$U" "$@"; }
+now(){ cut -d. -f1 /proc/uptime; }
+event(){
+  echo "$(date '+%d.%m %H:%M') $*" >>events
+  tail -n 100 events >recent && mv recent events
+  logger -t awg11 "$*"
+}
+state(){ echo "$*" >next && mv next state; }
+enabled(){
+  [ -s "$P" ] && [ "$(cat /etc/split/proto)" = awg ] &&
+  [ "$(cat /etc/split/channel)" = awg ] && uci -q get network.split_rule >/dev/null &&
+  [ "$(uci -q get network.awg0.disabled)" != 1 ] && [ ! -s /tmp/easyui-awg.txt ]
+}
+cleanup(){
+  if [ -e owned ]; then ip link del awgcheck 2>/dev/null; rm -f owned; fi
+  rm -f addr conf lines checking
+}
+alive(){
+  ping -I "$1" -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 ||
+  ping -I "$1" -c 1 -W 2 9.9.9.9 >/dev/null 2>&1 ||
+  curl -4 -fs --interface "if!$1" --max-time 4 https://1.1.1.1/cdn-cgi/trace -o /dev/null
+}
+wan(){
+  dev=$(ip -4 route get 77.88.8.8 | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev")print $(i+1)}')
+  [ -n "$dev" ] && [ "$dev" != awg0 ] && {
+    ping -I "$dev" -c1 -W2 77.88.8.8 >/dev/null 2>&1 ||
+    ping -I "$dev" -c1 -W2 8.8.8.8 >/dev/null 2>&1
+  }
+}
+probe(){
+  profile prep "$1" || return 2
+  ip link add awgcheck type amneziawg || return 1
+  touch owned
+  awg setconf awgcheck conf 2>/dev/null &&
+  ip addr add "$(cat addr)/32" dev awgcheck noprefixroute &&
+  ip link set awgcheck mtu "$(/usr/bin/python3 -B /usr/libexec/mtu151/control151.py get "$1" 2>/dev/null || echo 1380)" up || return 1
+  alive awgcheck || return 1
+  stats=$(ping -I awgcheck -c3 -W2 1.1.1.1 2>/dev/null)
+  rx=$(echo "$stats" | awk '/packets transmitted/{print $4+0}')
+  ms=$(echo "$stats" | awk -F / '/round-trip/{print int($4)}')
+  rate=-
+  if [ "$2" = speed ]; then
+  rate=$(curl -4 -fs --interface 'if!awgcheck' -m 5 --max-filesize 131072 -o /dev/null -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=131072') || rate=0
+  fi
+  awg show awgcheck latest-handshakes | awk '$2>0{ok=1} END{exit !ok}' || return 1
+  return 0
+}
+switch_to(){
+  [ -n "$1" ] && [ "$1" != "$cur" ] || return 1
+  (
+    flock -n 8 || exit 1
+    enabled && [ "$(profile active)" = "$cur" ] && [ "$(cat "$P")" = "$primary" ] || exit 1
+    [ -z "$(uci changes network)" ] && [ -z "$(uci changes firewall)" ] || exit 1
+    [ "$(mon valid "$1")" = yes ] || exit 1
+    profile prep "$1" || exit 1
+    AWG_AUTO=1 /usr/libexec/easyui awg_apply "$1" 8>&- 9>&- | grep -q '"ok":[ ]*true' || exit 1
+    profile select "$1" "$cur" || exit 1
+    echo "$(date +%s) $1" >auto14
+    event "$2 $1"
+    state "Подключение…"
+    now >switched
+  ) 8>"$D/mutex"
+  result=$?
+  cleanup
+  return $result
+}
+mon(){ ( flock 7; ucode "$(dirname "$U")/monitor.uc" "$@" ) 7>"$D/joblock"; }
+measure(){ measure_locked "$@" 6>"$D/probe15.lock"; }
+measure_locked(){
+  flock 6 || return 3
+  [ -n "$1" ] || return 1
+  echo "$1" >checking
+  probe "$1" "$2"
+  result=$?
+  cleanup
+  [ "$(profile active)" = "$cur" ] && enabled || return 3
+  case "$result" in
+    0) mon result "$1" ok "${ms:-2000}" "${rx:-0}" "$rate" || return 3 ;;
+    2) mon result "$1" bad ;;
+    *) wan || return 3; mon result "$1" fail ;;
+  esac
+  return "$result"
+}
+live14(){
+  echo "$(date +%s) $cur $1 ${2:-0}" >live14.next && mv live14.next live14
+}
+test14(){
+  answer=$(ping -I awg0 -c1 -W2 1.1.1.1 2>/dev/null)
+  if [ "$?" = 0 ]; then
+    live14 ok "$(echo "$answer"|awk -F / '/round-trip/{print int($4)}')"
+    return 0
+  fi
+  if ping -I awg0 -c1 -W2 9.9.9.9 >/dev/null 2>&1 || curl -4 -fs --interface 'if!awg0' -m 4 https://1.1.1.1/cdn-cgi/trace -o /dev/null; then live14 ok 0; return 0; fi
+  return 1
+}
+tick(){
+  delay=15
+  if ! enabled; then state "Пауза"; rm -f fails recovered check; return; fi
+  cur=$(profile active) || { state "Нет профиля"; return; }
+  primary=$(cat "$P")
+  last=$(cat switched 2>/dev/null || echo 0)
+  [ $(($(now)-last)) -ge 30 ] || return
+  if test14; then
+    rm -f fails retry
+    if [ "$(cat state 2>/dev/null)" != "Туннель отвечает" ]; then mon result "$cur" live; fi
+    state "Туннель отвечает"
+    if [ "$cur" = "$primary" ]; then rm -f recovered check
+    elif [ "$(now)" -ge "$(cat check 2>/dev/null || echo 0)" ]; then
+      echo $(($(now)+600)) >check
+      set -- $(mon main)
+      if [ "$1" = "$primary" ] && measure "$1" "$2"; then
+        if [ -f recovered ]; then
+          switch_to "$primary" "Возврат на основной" && rm -f recovered check
+        else
+          touch recovered; echo $(($(now)+60)) >check
+        fi
+      else rm -f recovered; fi
+      return
+    fi
+    set -- $(mon next)
+    if [ -n "$1" ]; then measure "$1" "$2"; delay=2; fi
+    return
+  fi
+  rm -f recovered
+  wan || { live14 wan; state "Проверка провайдера не прошла"; return; }
+  if awg show awg0 latest-handshakes 2>/dev/null | awk -v t="$(date +%s)" '$2>0&&t-$2<200{ok=1} END{exit !ok}'; then live14 fail; else live14 handshake; fi
+  count=$(cat fails 2>/dev/null || echo 0)
+  count=$((count+1)); echo "$count" >fails
+  if [ "$count" -lt 3 ]; then state "Нет ответа ($count/3)"; return; fi
+  [ "$(now)" -ge "$(cat retry 2>/dev/null || echo 0)" ] || return
+  state "Проверка резерва…"
+  [ "$count" != 3 ] || mon result "$cur" fail
+  set -- $(mon rescue)
+  if [ -n "$1" ]; then
+    candidate=$1
+    measure "$candidate" light
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      if alive awg0; then rm -f fails; state "Связь восстановлена"; return; fi
+      if switch_to "$candidate" "Выбран резерв"; then rm -f fails check retry; return; fi
+    elif [ "$rc" != 3 ]; then delay=1; return
+    fi
+  fi
+  state "Повтор через 2 минуты"
+  event "Переключения нет. Повтор через 2 мин"
+  echo $(($(now)+120)) >retry
+}
+exec 9>"$D/lock"
+flock -n 9 || exit 1
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+cleanup
+if [ "$1" = run ]; then
+  while :; do tick; sleep "$delay" 9>&- & wait $!; done
+fi

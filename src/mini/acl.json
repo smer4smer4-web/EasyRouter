@@ -1,0 +1,7 @@
+{
+ "easyrouter-mini": {
+  "description": "Управление EasyRouter Mini",
+  "read": {"ubus":{"ermini":["status"]}},
+  "write": {"ubus":{"ermini":["apply"]}}
+ }
+}

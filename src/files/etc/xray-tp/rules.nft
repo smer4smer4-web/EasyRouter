@@ -1,0 +1,18 @@
+table inet xray_tp {
+  set bypass4 {
+    type ipv4_addr; flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
+  }
+  chain prerouting {
+    type filter hook prerouting priority mangle + 5; policy accept;
+    iifname != "br-lan" return
+    ip daddr @bypass4 return
+    meta l4proto { tcp, udp } meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
+  }
+  # IPv6 is not proxied: block it from LAN so devices fall back to IPv4 instead of leaking past the tunnel
+  chain forward6 {
+    type filter hook forward priority filter - 1; policy accept;
+    iifname "br-lan" meta nfproto ipv6 reject
+  }
+}

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><meta http-equiv="Cache-Control" content="no-store">
+<title>Мой роутер · EasyRouter Mini</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:20px 16px 70px;background:#eff4f7;color:#152c3b;max-width:680px;font:16px/1.48 system-ui,sans-serif}
+header,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin-bottom:24px}header b{letter-spacing:-.6px;font-size:20px}small{font-size:13px;font-weight:600;color:#007466}
+a{color:#075e74;text-underline-offset:4px}h1{font-size:26px;letter-spacing:-.7px;margin:6px 0 16px}
+h2{font-size:18px;margin:0 0 12px}p{font-size:14px;color:#516779;margin:10px 0}
+article,form{padding:20px;border-radius:20px;background:white;margin:14px 0;box-shadow:0 3px 14px #18375208}
+button,input,textarea,select{font:inherit;border-radius:12px;padding:12px;border:1px solid #c6d3db;width:100%;margin:6px 0 12px;background:white;color:inherit}
+button{color:white;background:#067565;font-weight:600;border:0;cursor:pointer;min-height:46px;margin:6px 0;touch-action:manipulation}
+button:disabled{opacity:.55;cursor:wait}button.secondary{color:#065c56;background:#e6f4f2}button.danger{color:#aa3030;background:#fff0ee}
+nav{flex-wrap:nowrap;gap:4px;padding:4px;background:#dae6ec;border-radius:15px}nav button{color:#364e5e;background:none;margin:0;padding:9px 3px;font-size:14px}
+nav button.active{background:white;color:#067565;box-shadow:0 2px 6px #0001}
+.line{border-top:1px solid #edf1f3;padding:11px 0;font-size:14px;color:#516779}.line b{color:#152c3b;overflow-wrap:anywhere}
+#state{display:inline-block;border-radius:20px;background:#eef2f6;padding:6px 12px;font-weight:600;font-size:14px}
+#state.good{color:#006553;background:#d9f6ec}#state.wait{color:#985109;background:#fff0ca}
+#msg:not(:empty){border-radius:14px;background:#fff2cf;color:#723c08;padding:12px;margin:14px 0}
+textarea{resize:vertical;font:13px monospace}label{font-weight:600;font-size:14px}
+[hidden]{display:none!important}
+</style>
+<header><b>EasyRouter <small>MINI</small></b><a href="/cgi-bin/luci/">OpenWrt · LuCI ↗</a></header>
+<div id="msg" role="status"></div>
+<form id="login"><h1>Мой роутер</h1><label>Пароль администратора OpenWrt<input type="password" id="pwd" autocomplete="current-password"></label><button>Войти</button></form>
+<main id="panel" hidden>
+<nav><button data-tab="home">Главная</button><button data-tab="vpn">VPN</button><button data-tab="routes">Маршруты</button></nav>
+<section id="home"><article><span id="state"></span><h1>Обход блокировок</h1>
+<p id="info"></p><button id="power"></button></article><article><h2>AmneziaWG</h2><div id="metrics"></div></article>
+<article><h2>Система</h2><div id="system"></div></article>
+<button class="secondary" id="refresh">Обновить</button><button class="secondary" id="logout">Выйти</button></section>
+<section id="vpn" hidden><article><h1>Серверы AmneziaWG</h1><p id="profile"></p>
+<label>Сохранённые профили<select id="servers"></select></label>
+<button id="choose" class="secondary">Выбрать основным</button>
+<button id="auto" class="secondary"></button>
+<p id="watchinfo">Проверка раз в минуту. Резерв включается после двух проверок без маршрута или свежего обмена ключами. Возврат на основной — вручную или при следующем включении.</p>
+<button class="danger" id="clear">Удалить выбранный профиль</button></article>
+<article><h2>Добавить сервер</h2>
+<label>Выберите файл .conf<input id="file" type="file" accept=".conf,.txt"></label>
+<label>Или вставьте конфигурацию<textarea id="conf" rows="7" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="[Interface]&#10;…&#10;[Peer]&#10;…"></textarea></label>
+<p>Один сервер в каждом файле, адрес IPv4 и AllowedIPs = 0.0.0.0/0. До пяти профилей. Со второго включается резервирование. DNS из файла не применяется. Используйте доверенную сеть и HTTPS для передачи ключей.</p>
+<button id="save">Добавить профиль</button>
+</article></section>
+<section id="routes" hidden><article><h1>Маршруты</h1>
+<label>Куда направлять трафик устройств<select id="mode"><option value="geo">Россия напрямую, остальное через VPN</option><option value="all">Весь внешний IPv4 через VPN</option></select></label>
+<p>В режиме «Россия напрямую» используются IP-сети из встроенного списка. Местоположение сайта и его сервера может различаться.</p>
+<p>Локальные сети и запросы самого роутера, включая DNS, идут напрямую. При включённом обходе пересылка IPv6 из LAN блокируется. При потере связи с сервером выбранный VPN-трафик остаётся в туннеле.</p>
+<button id="apply">Применить режим</button></article></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let sid='',data={},timer,busy=false,editing=false,session=0,revision=0;
+const note=t=>$('msg').textContent=t;
+async function rpc(obj,method,args={}){
+ const res=await fetch('/ubus',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'call',params:[sid||'0'.repeat(32),obj,method,args]}),signal:AbortSignal.timeout(12000)});
+ const r=(await res.json()).result;
+ if(!r||r[0]!==0)throw Error('Проверьте вход и доступность службы Mini.');
+ return r[1]||{};
+}
+function rows(id,items){
+ $(id).replaceChildren(...items.map(([name,value])=>{
+  const line=document.createElement('div'),b=document.createElement('b');
+  line.className='line';line.append(name,b);b.textContent=value;return line
+ }));
+}
+function view(tab){
+ for(const b of document.querySelectorAll('nav button')){
+  const show=b.dataset.tab===tab;b.classList.toggle('active',show);$(b.dataset.tab).hidden=!show;
+ }
+ scrollTo(0,0);
+}
+function route(){view(['home','vpn','routes'].includes(location.hash.slice(1))?location.hash.slice(1):'home')}
+window.onhashchange=route;
+document.querySelector('nav').onclick=e=>{const b=e.target.closest('button[data-tab]');if(b)location.hash=b.dataset.tab};
+function wipe(){$('file').value='';$('conf').value=''}
+function exit(){clearInterval(timer);session++;sid='';data={};wipe();editing=false;$('panel').hidden=true;$('login').hidden=false}
+function draw(){
+ const d=data,up=d.enabled&&d.route&&d.age>=0&&d.age<=210;
+ $('state').textContent=d.busy?'Применение…':!d.enabled?'Выключен':up?'Туннель активен':'Нет свежего ответа';
+ $('state').className=up?'good':d.enabled?'wait':'';
+ $('info').textContent=!d.has?'Добавьте профиль AmneziaWG, чтобы включить VPN.':d.enabled?(d.mode==='geo'?'Россия напрямую, остальное через VPN.':'Весь внешний IPv4 через VPN.'):'Устройства выходят в интернет напрямую.';
+ $('power').textContent=!d.has?'Добавить профиль':d.enabled?'Выключить обход':'Включить обход';
+ const list=d.list||[],sel=$('servers');
+ $('profile').textContent=d.has?'Занято '+list.length+' из 5. Выбран для подключения: '+d.host:'Загрузите первый профиль ниже.';
+ const version=JSON.stringify([list,d.active,d.first,d.enabled]);
+ if(sel.dataset.version!==version){
+  const prev=sel.value;
+  sel.replaceChildren(...list.map(x=>{const el=document.createElement('option');el.value=x.id;
+   el.textContent=x.id+' · '+x.host+':'+x.port+(x.id===d.first?' · основной':'')+(x.id===d.active&&d.enabled?' · активен':'');return el}));
+  sel.value=list.some(x=>x.id===prev)?prev:d.active;
+  sel.dataset.version=version;
+ }
+ for(const id of ['choose','servers','clear'])$(id).hidden=!d.has;
+ $('auto').hidden=$('watchinfo').hidden=list.length<2;
+ $('auto').textContent=d.auto?'Выключить авторезерв':'Включить авторезерв';
+ if(!editing)$('mode').value=d.mode;
+ for(const id of ['power','save','clear','apply','choose','auto','servers'])$(id).disabled=!!(busy||d.busy||(id==='save'&&list.length>=5)||(id==='clear'&&d.enabled&&sel.value===d.active));
+ const mb=x=>(x/1048576).toFixed(2)+' МиБ';
+ rows('metrics',[['Сервер',d.host||'—'],['Последний обмен ключами',d.age<0?'—':d.age+' с назад'],['Получено / отправлено',mb(d.rx)+' / '+mb(d.tx)]]);
+}
+async function refresh(){
+ if(busy||!sid)return;
+ const token=session,rev=++revision;
+ const next=await rpc('ermini','status');
+ if(token!==session||busy||rev!==revision)return;
+ data=next;draw();
+}
+const errors={reverted:'Применить не удалось. Возвращены прежние настройки.',conflict:'Изменения отменены. Проверьте конфликты настроек и поддержку AWG.',recovery:'Нужен ручной откат. Копии в /tmp/ermini-work.'};
+async function act(op){
+ if(busy||data.busy)return;
+ busy=true;revision++;draw();note('Проверяю настройки…');
+ try{
+  const result=await rpc('ermini','apply',{op,id:$('servers').value||'',mode:op==='mode'?$('mode').value:data.mode,conf:op==='save'?$('conf').value:''});
+  if(!result.ok)throw Error(result.error||'Ошибка конфигурации');
+  if(op==='save')wipe();
+  note('Применяю настройки…');
+  for(let i=0;i<36;i++){
+   await new Promise(r=>setTimeout(r,850));
+   data=await rpc('ermini','status');
+   if(data.result==='recovery')throw Error(errors.recovery);
+   if(data.busy)continue;
+   if(data.result!=='ok')throw Error(errors[data.result]||'Проверьте состояние роутера');
+   editing=false;location.hash=['save','clear','select','auto'].includes(op)?'vpn':'home';note(op==='save'?'Профиль добавлен.':'Настройки применены.');return;
+  }
+  note('Проверьте состояние через несколько секунд.');
+ }catch(e){note(e.message)}finally{busy=false;draw()}
+}
+$('login').onsubmit=async e=>{
+ e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;note('');
+ try{
+  sid=(await rpc('session','login',{username:'root',password:$('pwd').value,timeout:1800})).ubus_rpc_session;
+  if(!sid)throw Error('Проверьте пароль');
+  await refresh();
+  const [b,i]=await Promise.all([rpc('system','board'),rpc('system','info')]);
+  rows('system',[['Модель',b.model],['OpenWrt',b.release.version],['ОЗУ',Math.round(i.memory.total/1048576)+' МиБ']]);
+  $('login').hidden=true;$('panel').hidden=false;route();
+  timer=setInterval(()=>{if(!document.hidden)refresh().catch(()=>note('Нет связи. Проверьте роутер или войдите снова.'))},6000);
+ }catch(e){exit();note(e.message)}finally{$('pwd').value='';btn.disabled=false}
+};
+$('power').onclick=()=>{if(!data.has)location.hash='vpn';else act(data.enabled?'off':'on')};
+$('file').onchange=async()=>{const f=$('file').files[0];if(!f)return;$('conf').value='';if(f.size>16384)return note('Файл больше 16 КиБ');$('conf').value=await f.text();note('')};
+$('save').onclick=()=>act('save');
+$('servers').onchange=draw;
+$('choose').onclick=()=>act('select');
+$('auto').onclick=()=>act('auto');
+$('clear').onclick=()=>{if(confirm('Удалить выбранный профиль с роутера?'))act('clear')};
+$('mode').onchange=()=>editing=true;
+$('apply').onclick=()=>{if(!data.has){location.hash='vpn';note('Сначала добавьте профиль.')}else act('mode')};
+$('refresh').onclick=()=>refresh().then(()=>note(errors[data.result]||'')).catch(e=>note(e.message));
+$('logout').onclick=()=>{if(busy)return;rpc('session','destroy').catch(()=>{});exit();note('')};
+</script></html>

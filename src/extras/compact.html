@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мой роутер · EasyRouter Compact</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px 18px;font:16px/1.5 system-ui;color:#162636;background:#eff4f7;max-width:760px}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(23px,5vw,32px);letter-spacing:-.04em;margin:28px 0 14px}h2{font-size:18px;margin:0 0 14px}
+article{background:white;border-radius:20px;padding:22px;margin-bottom:16px;box-shadow:0 3px 15px #132a4208}
+p,small,dt{color:#516779}b{color:#06685c}a{color:#005d72;text-underline-offset:4px}button,input{font:inherit;padding:12px 16px;border-radius:12px}
+button{color:white;background:#06685c;border:0;cursor:pointer}button:disabled{opacity:.55}
+input{width:100%;margin:8px 0 15px;border:1px solid #9faeb9}dl{margin:0}.row{padding:10px 0;border-top:1px solid #edf1f3}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
+#msg{color:#ab391a}#logout{color:#06685c;background:#deeeeb}
+</style>
+<header><b>EasyRouter <small>Compact</small></b><a href="/cgi-bin/luci/">OpenWrt · LuCI ↗</a></header>
+<h1>Мой роутер</h1>
+<form id="login"><article><h2>Вход в панель</h2><label>Пароль администратора OpenWrt<input type="password" autocomplete="current-password" id="pwd"></label><button>Войти</button></article></form>
+<div id="msg" role="alert"></div>
+<main hidden id="panel"><article><h2>Система</h2><dl id="board"></dl></article><article><h2>Подключения</h2><dl id="net"></dl></article>
+<footer><button id="refresh">Обновить</button><button id="logout">Выйти</button></footer></main>
+<p>Компактный режим показывает состояние роутера. Для изменения настроек откройте LuCI.</p>
+<script>
+const $=id=>document.getElementById(id);
+let sid='',gen=0;
+async function call(obj,method,data={}){
+ const res=await fetch('/ubus',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'call',params:[sid||'0'.repeat(32),obj,method,data]}),signal:AbortSignal.timeout(12000)});
+ const r=(await res.json()).result;
+ if(!r||r[0]!==0)throw Error('Проверьте пароль и доступ к ubus.');
+ return r[1]||{};
+}
+function rows(id,list){
+ $(id).replaceChildren(...list.map(([name,value])=>{
+  const el=document.createElement('div');el.className='row';
+  for(const [tag,text] of [['dt',name],['dd',value]]){const n=document.createElement(tag);n.textContent=text;el.append(n)}
+  return el;
+ }));
+}
+function reset(){gen++;sid='';$('panel').hidden=true;$('login').hidden=false;rows('net',[]);rows('board',[])}
+async function update(){
+ const token=++gen;$('refresh').disabled=true;$('msg').textContent='';
+ try{
+  const [b,i,n]=await Promise.all([call('system','board'),call('system','info'),call('network.interface','dump')]);
+  if(token!==gen)return;
+  rows('board',[['Модель',b.model],['OpenWrt',b.release.version],['Время работы',Math.floor(i.uptime/3600)+' ч '+Math.floor(i.uptime/60%60)+' мин'],['Свободно ОЗУ',Math.round((i.memory.available||i.memory.free)/1048576)+' МиБ']]);
+  rows('net',n.interface.filter(x=>x.interface!=='loopback').map(x=>[x.interface,x.up?(x['ipv4-address']||[]).map(a=>a.address).join(', ')||'Подключено':'Отключено']));
+  $('panel').hidden=false;$('login').hidden=true;
+ }catch(e){if(token===gen){reset();$('msg').textContent='Не удалось обновить данные. Войдите снова или откройте LuCI.'}}
+ finally{$('refresh').disabled=false}
+}
+$('login').onsubmit=async e=>{
+ e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;
+ try{const r=await call('session','login',{username:'root',password:$('pwd').value,timeout:600});sid=r.ubus_rpc_session;if(!sid)throw Error();await update()}
+ catch{$('msg').textContent='Вход не выполнен. Проверьте пароль и доступ к /ubus.'}
+ finally{$('pwd').value='';btn.disabled=false}
+};
+$('refresh').onclick=update;
+$('logout').onclick=()=>{call('session','destroy').catch(()=>{});reset()};
+</script></html>

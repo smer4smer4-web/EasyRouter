@@ -1,0 +1,29 @@
+#!/bin/sh
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+R=/tmp/vpn14
+D=/etc/easyui/stats
+mkdir -p "$R" /tmp/awg11
+task(){
+ (
+ flock 6
+ ucode /usr/libexec/awg11/stats14.uc "$@" 2>"$R/err"
+ ) 6>"$R/lock"
+}
+case "$1" in
+ run)
+   mkdir -p "$D" || touch "$R/fault"
+   trap 'task flush >/dev/null; exit 0' TERM INT
+   task init || touch "$R/fault"
+   while :; do
+     if [ -e "$R/fault" ] && [ "$(date +%s)" -ge "$(cat "$R/retry" 2>/dev/null || echo 0)" ]; then
+        echo $(($(date +%s)+300)) >"$R/retry"
+        rm -f "$R/fault"
+        task init || touch "$R/fault"
+     fi
+     task collect || { touch "$R/fault"; logger -t vpn14 "Ошибка статистики, временное хранение в ОЗУ"; }
+     sleep 15 & wait $!
+   done ;;
+ mini|report|log|backup|clear|settings|flush)
+   task "$@" || echo '{"ok":false,"error":"Статистика временно недоступна"}' ;;
+esac

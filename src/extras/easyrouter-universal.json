@@ -1,0 +1,7 @@
+{
+ "admin/easyrouter": {
+  "title": "EasyRouter",
+  "order": 85,
+  "action": {"type":"view","path":"easyrouter-universal"}
+ }
+}

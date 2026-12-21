@@ -1,0 +1,19 @@
+{
+	"easyui": {
+		"description": "Простая страница управления роутером",
+		"read": {
+			"file": {
+				"/tmp/easyui-sub.txt": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/easyui": [ "exec" ],
+				"/usr/libexec/easyui *": [ "exec" ],
+				"/tmp/easyui-vpn.json": [ "write" ],
+				"/tmp/easyui-sb.json": [ "write" ],
+				"/tmp/easyui-awg.txt": [ "write" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,4 @@
+#!/bin/sh /etc/rc.common
+# правила устройств и учёт трафика после загрузки
+START=99
+start() { /usr/libexec/easydev init; }

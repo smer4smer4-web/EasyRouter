@@ -1,0 +1,1009 @@
+#!/bin/sh
+# Backend простой веб-страницы роутера. Вызывается через ubus file.exec.
+# Использование: easyui <действие> [аргументы...]  -> JSON в stdout
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /usr/share/libubox/jshn.sh
+
+VPN=awg0
+SPLIT=/etc/split
+CH=/etc/split/channel.sh
+RES=/tmp/easy-wan-result
+USBST=/tmp/easy-usb-state
+BAK=/tmp/easy-bak
+
+# менеджер пакетов: apk (OpenWrt 25.12+) или opkg (24.10 и раньше)
+pkg_has() { if command -v apk >/dev/null 2>&1; then apk info -e "$1" >/dev/null 2>&1; else opkg list-installed 2>/dev/null | grep -q "^$1 "; fi; }
+pkg_cmd() { if command -v apk >/dev/null 2>&1; then echo "apk update && apk add $*"; else echo "opkg update && opkg install $*"; fi; }
+
+fail() { json_init; json_add_boolean ok 0; json_add_string error "$1"; json_dump; exit 0; }
+done_ok() { json_init; json_add_boolean ok 1; [ -n "$1" ] && json_add_string message "$1"; json_dump; exit 0; }
+
+# запуск в фоне, чтобы ответ ушёл раньше перезапуска сети
+bg() { ( exec 8>&-; sleep 2; eval "$1" ) </dev/null >/dev/null 2>&1 & }
+
+internet_ok() { ping -c1 -W2 77.88.8.8 >/dev/null 2>&1 || ping -c1 -W2 1.1.1.1 >/dev/null 2>&1; }
+
+ap_ifaces() { uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)\.mode='ap'$/\1/p"; }
+radios()    { uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"; }
+
+get_mode() {
+	if uci -q get wireless.easy_sta >/dev/null && [ "$(uci -q get wireless.easy_sta.disabled)" != 1 ] \
+	   && [ "$(uci -q get network.wwan.auto)" != 0 ]; then
+		echo wifi
+	elif uci -q get network.usbwan >/dev/null && [ "$(uci -q get network.usbwan.auto)" != 0 ]; then
+		echo usb
+	else
+		uci -q get network.wan.proto || echo dhcp
+	fi
+}
+mode_iface() { case "$1" in wifi) echo wwan;; usb) echo usbwan;; *) echo wan;; esac; }
+
+# ---------------- статус ----------------
+act_status() {
+	json_init
+	json_add_boolean ok 1
+	json_add_string model "$(cat /tmp/sysinfo/model 2>/dev/null)"
+	json_add_int uptime "$(cut -d. -f1 /proc/uptime)"
+
+	now=$(date +%s); hs=0
+	for t in $(awg show $VPN latest-handshakes 2>/dev/null | awk '{print $2}'); do
+		[ "$t" -gt "$hs" ] 2>/dev/null && hs=$t
+	done
+	if [ "$hs" -gt 0 ]; then age=$((now - hs)); else age=-1; fi
+	json_add_int handshake_age $age
+
+	if [ -x $CH ]; then
+		eval "$($CH vars)"
+	else
+		CH_MODE=awg; CH_ACTIVE=$VPN; CH_VLESS=0; CH_VLESS_PRESENT=0
+		CH_ON=$([ "$(uci -q get network.$VPN.auto)" = 0 ] && echo 0 || echo 1)
+		CH_AWG=$([ $age -ge 0 ] && [ $age -lt 200 ] && echo 1 || echo 0)
+	fi
+	awg_present=$(uci -q get network.$VPN >/dev/null && echo 1 || echo 0)
+	json_add_boolean vpn_present "$([ $awg_present = 1 ] || [ "$CH_VLESS_PRESENT" = 1 ] && echo 1 || echo 0)"
+	json_add_boolean vpn_enabled "$CH_ON"
+	json_add_string channel_mode "$CH_MODE"
+	json_add_string channel_active "$CH_ACTIVE"
+	json_add_boolean awg_ok "$CH_AWG"
+	json_add_boolean vless_ok "$CH_VLESS"
+	json_add_boolean vless_present "$CH_VLESS_PRESENT"
+	json_add_boolean awg_enabled "$([ $awg_present = 1 ] && [ "$(uci -q get network.$VPN.disabled)" != 1 ] && echo 1 || echo 0)"
+	json_add_boolean proxy_enabled "$([ "$(uci -q get sing-box.main.enabled)" = 1 ] && echo 1 || echo 0)"
+	set -- $(awg show $VPN transfer 2>/dev/null | awk '{r+=$2; t+=$3} END {print r+0, t+0}')
+	json_add_string rx "${1:-0}"
+	json_add_string tx "${2:-0}"
+
+	mode=$(get_mode); ifc=$(mode_iface "$mode")
+	st=$(ubus call network.interface.$ifc status 2>/dev/null)
+	json_add_string wan_mode "$mode"
+	json_add_string wan_ssid "$(uci -q get wireless.easy_sta.ssid)"
+	json_add_boolean wan_up "$([ "$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)" = true ] && echo 1 || echo 0)"
+	json_add_string wan_ip "$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+	json_add_boolean internet "$(internet_ok && echo 1 || echo 0)"
+	add_proto_status
+	if [ -s /etc/easy-remote/conf ] && /etc/init.d/easy-remote enabled 2>/dev/null; then
+		. /etc/easy-remote/conf
+		json_add_string remote_url "https://$VPS:$HTTPS_PORT/"
+		json_add_string remote_state "$(cut -d' ' -f1 /tmp/easy-remote.ok 2>/dev/null)"
+		json_add_boolean remote_running "$(pgrep -f 'dbclient.*routertun' >/dev/null && echo 1 || echo 0)"
+	fi
+	json_dump
+}
+
+# ---------------- VPN вкл/выкл ----------------
+act_channel() {
+	[ -x $CH ] || fail "VLESS на роутере не установлен"
+	case "$1" in auto|awg|vless) ;; *) fail "Неизвестный режим" ;; esac
+	$CH set "$1" >/dev/null 2>&1
+	done_ok
+}
+
+act_vpn() {
+	if [ -x $CH ]; then
+		case "$1" in on|off) $CH "$1" >/dev/null 2>&1; done_ok ;; *) fail "Неизвестная команда" ;; esac
+	fi
+	uci -q get network.$VPN >/dev/null || fail "Туннель $VPN не настроен"
+	case "$1" in
+		on)  uci -q delete network.$VPN.auto; uci commit network; ifup $VPN ;;
+		off) uci set network.$VPN.auto='0';   uci commit network; ifdown $VPN ;;
+		*)   fail "Неизвестная команда" ;;
+	esac
+	done_ok
+}
+
+# ---------------- сайты ----------------
+kind_ok() { case "$1" in vpn|direct) return 0;; esac; return 1; }
+dom_ok()  { echo "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; }
+dom_list() { grep -vE '^[[:space:]]*(#|$)' "$SPLIT/$1-domains.txt" 2>/dev/null; }
+
+apply_domains() {
+	for k in vpn direct; do
+		uci -q delete dhcp.split_$k
+		doms=$(dom_list $k)
+		if [ -n "$doms" ]; then
+			uci set dhcp.split_$k=ipset
+			uci add_list dhcp.split_$k.name="split_${k}_dom"
+			for d in $doms; do uci add_list dhcp.split_$k.domain="$d"; done
+		fi
+	done
+	uci commit dhcp
+	service dnsmasq restart >/dev/null 2>&1
+}
+
+# IP-адреса и подсети: отдельные наборы nft, которые перекрывают общее правило (после split_mark)
+IPNFT=/etc/nftables.d/91-split-ips.nft
+ip_ok() {
+	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$' || return 1
+	echo "$1" | awk -F'[./]' '{for(i=1;i<=4;i++) if($i>255) exit 1}'
+}
+ip_list() { grep -vE '^[[:space:]]*(#|$)' "$SPLIT/ip-$1.txt" 2>/dev/null; }
+apply_ips() {
+	tmp=/tmp/easy-ips.nft
+	{
+		for k in vpn direct; do
+			echo "set split_ip_$k {"
+			echo "  type ipv4_addr; flags interval; auto-merge;"
+			l=$(ip_list $k | tr '\n' ',' | sed 's/,$//')
+			[ -n "$l" ] && echo "  elements = { $l }"
+			echo "}"
+		done
+		cat <<'EOF'
+chain split_ip_override {
+  type filter hook prerouting priority mangle + 2; policy accept;
+  iifname != "br-lan" return
+  ip daddr @split_ip_direct meta mark set 0x0 return
+  ip daddr @split_ip_vpn meta mark set 0x100
+}
+EOF
+	} > $tmp
+	[ -f $IPNFT ] && cp $IPNFT $IPNFT.bak
+	mv $tmp $IPNFT
+	if fw4 check >/dev/null 2>&1; then
+		service firewall reload >/dev/null 2>&1; rm -f $IPNFT.bak; return 0
+	fi
+	if [ -f $IPNFT.bak ]; then mv $IPNFT.bak $IPNFT; else rm -f $IPNFT; fi
+	return 1
+}
+
+act_sites() {
+	json_init
+	json_add_boolean ok 1
+	for k in vpn direct; do
+		json_add_array "$k"
+		for d in $(dom_list $k) $(ip_list $k); do json_add_string "" "$d"; done
+		json_close_array
+	done
+	json_dump
+}
+
+act_site_add() {
+	kind_ok "$1" || fail "Неверный список"
+	d=$(echo "$2" | tr 'A-Z' 'a-z')
+	mkdir -p $SPLIT
+	other=$([ "$1" = vpn ] && echo direct || echo vpn)
+	if ip_ok "$d"; then
+		for k in vpn direct; do f="$SPLIT/ip-$k.txt"; [ -f "$f" ] && { grep -vxF "$d" "$f" > "$f.tmp"; mv "$f.tmp" "$f"; }; done
+		echo "$d" >> "$SPLIT/ip-$1.txt"
+		apply_ips || fail "Фаервол не принял адрес $d"
+		done_ok
+	fi
+	dnsmasq -v |grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)' || fail "Правила доменов требуют dnsmasq с nftset. Можно указать IP."
+	dom_ok "$d" || fail "Это не похоже на адрес сайта или IP"
+	f_other="$SPLIT/$other-domains.txt"
+	if [ -f "$f_other" ]; then grep -vxF "$d" "$f_other" > "$f_other.tmp"; mv "$f_other.tmp" "$f_other"; fi
+	f="$SPLIT/$1-domains.txt"
+	grep -qxF "$d" "$f" 2>/dev/null || echo "$d" >> "$f"
+	nft flush set inet fw4 split_${other}_dom 2>/dev/null
+	apply_domains
+	done_ok
+}
+
+act_site_del() {
+	kind_ok "$1" || fail "Неверный список"
+	if ip_ok "$2"; then
+		f="$SPLIT/ip-$1.txt"; [ -f "$f" ] && { grep -vxF "$2" "$f" > "$f.tmp"; mv "$f.tmp" "$f"; }
+		apply_ips || fail "Не удалось применить"
+		done_ok
+	fi
+	f="$SPLIT/$1-domains.txt"
+	[ -f "$f" ] || done_ok
+	grep -vxF "$2" "$f" > "$f.tmp"; mv "$f.tmp" "$f"
+	nft flush set inet fw4 split_${1}_dom 2>/dev/null
+	apply_domains
+	done_ok
+}
+
+# ---------------- Wi-Fi роутера ----------------
+jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+ap_of() { for s in $(ap_ifaces); do [ "$(uci -q get wireless.$s.device)" = "$1" ] && { echo "$s"; return; }; done; }
+
+act_wifi_info() {
+	st=$(ubus call network.wireless status 2>/dev/null)
+	r0=$(radios | head -n1)
+	hw=false; [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = 1 ] && hw=true
+	printf '{"ok":true,"country":"%s","hwoffload":%s,"radios":[' "$(jesc "$(uci -q get wireless.$r0.country)")" "$hw"
+	first=1
+	for r in $(radios); do
+		ap=$(ap_of "$r")
+		ifn=$(echo "$st" | jsonfilter -e "@.$r.interfaces[@.config.mode='ap'].ifname" 2>/dev/null | head -n1)
+		dev=${ifn:-$r}
+		fl=$(ubus call iwinfo freqlist "{\"device\":\"$dev\"}" 2>/dev/null); [ -n "$fl" ] || fl='{}'
+		tl=$(ubus call iwinfo txpowerlist "{\"device\":\"$dev\"}" 2>/dev/null); [ -n "$tl" ] || tl='{}'
+		inf=$(ubus call iwinfo info "{\"device\":\"$dev\"}" 2>/dev/null); [ -n "$inf" ] || inf='{}'
+		dis=false; [ "$(uci -q get wireless.$r.disabled)" = 1 ] && dis=true
+		apdis=false; [ -n "$ap" ] && [ "$(uci -q get wireless.$ap.disabled)" = 1 ] && apdis=true
+		[ $first = 1 ] || printf ','
+		first=0
+		printf '{"name":"%s","band":"%s","disabled":%s,"channel":"%s","htmode":"%s","txpower":"%s",' \
+			"$r" "$(uci -q get wireless.$r.band)" "$dis" "$(jesc "$(uci -q get wireless.$r.channel)")" \
+			"$(jesc "$(uci -q get wireless.$r.htmode)")" "$(jesc "$(uci -q get wireless.$r.txpower)")"
+		printf '"ap":"%s","ap_disabled":%s,"ssid":"%s","enc":"%s","key":"%s","freq":%s,"txp":%s,"info":%s}' \
+			"$ap" "$apdis" "$(jesc "$(uci -q get wireless.$ap.ssid)")" "$(jesc "$(uci -q get wireless.$ap.encryption)")" \
+			"$(jesc "$(uci -q get wireless.$ap.key)")" "$fl" "$tl" "$inf"
+	done
+	printf ']}\n'
+}
+
+# wifi_set <имя> <пароль> <защита> [имя для 5 ГГц]
+act_wifi_set() {
+	ssid="$1"; key="$2"; enc="${3:-psk2}"; ssid5="$4"
+	[ ${#ssid} -ge 1 ] && [ ${#ssid} -le 32 ] || fail "Имя сети: от 1 до 32 символов"
+	[ ${#ssid5} -le 32 ] || fail "Имя сети 5 ГГц: до 32 символов"
+	[ ${#key} -ge 8 ] && [ ${#key} -le 63 ] || fail "Пароль: от 8 до 63 символов"
+	case "$enc" in psk2|sae-mixed|sae) ;; *) fail "Неизвестный тип защиты" ;; esac
+	n=0
+	for s in $(ap_ifaces); do
+		r=$(uci -q get wireless.$s.device)
+		name="$ssid"
+		[ -n "$ssid5" ] && [ "$(uci -q get wireless.$r.band)" = 5g ] && name="$ssid5"
+		uci set wireless.$s.ssid="$name"
+		uci set wireless.$s.encryption="$enc"
+		uci set wireless.$s.key="$key"
+		uci -q delete wireless.$s.disabled
+		n=$((n+1))
+	done
+	[ $n -gt 0 ] || fail "На роутере не найдено точек доступа Wi-Fi"
+	uci commit wireless
+	bg "wifi reload"
+	done_ok "Wi-Fi перезапускается. Подключитесь заново."
+}
+
+# wifi_radios <страна> [<радио> <выкл 0/1> <канал> <ширина> <мощность dBm|пусто>]...
+act_wifi_radios() {
+	cc="$1"; shift
+	echo "$cc" | grep -Eq '^[A-Z0-9]{2}$' || fail "Неверный код страны"
+	while [ $# -ge 5 ]; do
+		r="$1"; dis="$2"; ch="$3"; ht="$4"; tx="$5"; shift 5
+		[ "$(uci -q get wireless.$r)" = wifi-device ] || fail "Неизвестный радиомодуль $r"
+		case "$dis" in 0|1) ;; *) fail "Неверное значение вкл/выкл" ;; esac
+		echo "$ch" | grep -Eq '^(auto|[0-9]{1,3})$' || fail "Неверный канал"
+		echo "$ht" | grep -Eq '^(EHT|HE|VHT|HT)(20|40|80|160|320)$' || fail "Неверная ширина канала"
+		[ -z "$tx" ] || echo "$tx" | grep -Eq '^[0-9]{1,2}$' || fail "Неверная мощность"
+		uci set wireless.$r.country="$cc"
+		uci set wireless.$r.channel="$ch"
+		uci set wireless.$r.htmode="$ht"
+		if [ -n "$tx" ]; then uci set wireless.$r.txpower="$tx"; else uci -q delete wireless.$r.txpower; fi
+		if [ "$dis" = 1 ]; then uci set wireless.$r.disabled=1; else uci -q delete wireless.$r.disabled; fi
+	done
+	uci commit wireless
+	bg "wifi reload"
+	done_ok "Применяю. Wi-Fi пропадёт примерно на минуту (на каналах 52–64 и 100–144 — до 1–10 минут, роутер проверяет радары)."
+}
+
+act_hwoffload() {
+	case "$1" in
+	on)
+		uci set firewall.@defaults[0].flow_offloading='1'
+		uci set firewall.@defaults[0].flow_offloading_hw='1'
+		grep -q 'mt7915e wed_enable' /etc/modules.conf 2>/dev/null || echo 'options mt7915e wed_enable=Y' >> /etc/modules.conf ;;
+	off)
+		uci set firewall.@defaults[0].flow_offloading='0'
+		uci set firewall.@defaults[0].flow_offloading_hw='0'
+		[ -f /etc/modules.conf ] && sed -i '/mt7915e wed_enable/d' /etc/modules.conf ;;
+	*) fail "Неизвестная команда" ;;
+	esac
+	uci commit firewall
+	service firewall restart >/dev/null 2>&1
+	done_ok "Сохранено. Полностью заработает после перезагрузки роутера."
+}
+
+act_wifi_scan() {
+	st=$(ubus call network.wireless status 2>/dev/null)
+	printf '{"ok":true,"radios":{'
+	first=1
+	for r in $(radios); do
+		ifn=$(echo "$st" | jsonfilter -e "@.$r.interfaces[0].ifname" 2>/dev/null)
+		[ -n "$ifn" ] || continue
+		res=$(ubus call iwinfo scan "{\"device\":\"$ifn\"}" 2>/dev/null)
+		[ -n "$res" ] || continue
+		[ $first = 1 ] || printf ','
+		first=0
+		printf '"%s":{"band":"%s","scan":%s}' "$r" "$(uci -q get wireless.$r.band)" "$res"
+	done
+	printf '}}\n'
+}
+
+# ---------------- VPN-профили ----------------
+VPNDB=/etc/easyui/vpn.json
+PXST=/tmp/easy-proxy-state
+IN_VPN=/tmp/easyui-vpn.json
+IN_SB=/tmp/easyui-sb.json
+IN_AWG=/tmp/easyui-awg.txt
+SUBF=/tmp/easyui-sub.txt
+
+tunnel_zone() {
+	uci show firewall | grep -E "\.network=.*'(awg0|vless)'" | sed -n 's/^firewall\.\([^.]*\)\.network=.*/\1/p' | head -n1
+}
+ensure_zone() {
+	z=$(tunnel_zone)
+	if [ -z "$z" ]; then
+		uci set firewall.split_zone=zone
+		uci set firewall.split_zone.name='awg'
+		uci set firewall.split_zone.input='REJECT'
+		uci set firewall.split_zone.output='ACCEPT'
+		uci set firewall.split_zone.forward='REJECT'
+		uci set firewall.split_zone.masq='1'
+		uci set firewall.split_zone.mtu_fix='1'
+		uci set firewall.split_fwd=forwarding
+		uci set firewall.split_fwd.src='lan'
+		uci set firewall.split_fwd.dest='awg'
+		z=split_zone
+	fi
+	uci show firewall.$z.network 2>/dev/null | grep -q "'$1'" || uci add_list firewall.$z.network="$1"
+	uci commit firewall
+	service firewall reload >/dev/null 2>&1
+}
+awg_installed() { pkg_has kmod-amneziawg; }
+
+act_vpn_get() {
+	if [ -s $VPNDB ]; then db=$(cat $VPNDB); else db=null; fi
+	sb=false; command -v sing-box >/dev/null && sb=true
+	aw=false; awg_installed && aw=true
+	conf=$(awg_export 2>/dev/null)
+	cur=$(json_init; json_add_string conf "$conf"; json_dump)
+	printf '{"ok":true,"db":%s,"singbox":%s,"awg_installed":%s,"proxy_state":"%s","sb_version":"%s","awg_current":%s}\n' \
+		"$db" "$sb" "$aw" "$(cat $PXST 2>/dev/null)" "$(jesc "$(sing-box version 2>/dev/null | head -n1)")" "$cur"
+}
+
+act_vpn_put() {
+	[ -s $IN_VPN ] || fail "Нет данных"
+	jsonfilter -i $IN_VPN -e '@' >/dev/null 2>&1 || { rm -f $IN_VPN; fail "Повреждённые данные"; }
+	mkdir -p /etc/easyui
+	mv $IN_VPN $VPNDB
+	chmod 600 $VPNDB
+	done_ok
+}
+
+act_awg_apply() {
+	[ -s $IN_AWG ] || fail "Нет данных"
+	awg_installed || { rm -f $IN_AWG; fail "На роутере не установлен AmneziaWG"; }
+	while read -r t k v; do
+		case "$t" in
+			peer) ;;
+			i|il|p|pl) echo "$k" | grep -Eq '^[a-z0-9_]+$' || { rm -f $IN_AWG; fail "Неверный параметр $k"; } ;;
+			*) rm -f $IN_AWG; fail "Повреждённые данные" ;;
+		esac
+	done < $IN_AWG
+	for s in $(uci show network | sed -n "s/^network\.\([^.=]*\)=amneziawg_awg0$/\1/p"); do uci delete network.$s; done
+	uci -q delete network.awg0
+	uci set network.awg0=interface
+	uci set network.awg0.proto='amneziawg'
+	peer=""
+	while read -r t k v; do
+		case "$t" in
+			i)    uci set network.awg0.$k="$v" ;;
+			il)   uci add_list network.awg0.$k="$v" ;;
+			peer) peer=$(uci add network amneziawg_awg0) ;;
+			p)    [ -n "$peer" ] && uci set network.$peer.$k="$v" ;;
+			pl)   [ -n "$peer" ] && uci add_list network.$peer.$k="$v" ;;
+		esac
+	done < $IN_AWG
+	if [ -n "$1" ]; then
+        selected=$(/usr/bin/python3 -B /usr/libexec/mtu151/control151.py get "$1" 2>/dev/null)
+        case "$selected" in 12[89]?|13??|14??|1500) uci set network.awg0.mtu="$selected" ;; esac
+    fi
+    rm -f $IN_AWG
+    uci commit network
+	ensure_zone awg0
+	bg "ifdown awg0; /etc/init.d/network reload; sleep 2; ifup awg0; sleep 10; [ -x $CH ] && $CH check"
+	done_ok "Подключаюсь к серверу AmneziaWG…"
+}
+
+act_awg_clear() {
+	uci -q get network.awg0 >/dev/null || done_ok
+	uci set network.awg0.disabled='1'
+	uci commit network
+	bg "ifdown awg0; [ -x $CH ] && $CH check"
+	done_ok
+}
+
+# текущий awg0 из настроек роутера -> текст .conf
+awg_export() {
+	uci -q get network.awg0 >/dev/null || return 1
+	[ "$(uci -q get network.awg0.proto)" = amneziawg ] || return 1
+	g() { uci -q get network.awg0.$1; }
+	pk=$(g private_key); [ -n "$pk" ] || return 1
+	echo "[Interface]"
+	echo "PrivateKey = $pk"
+	a=$(g addresses | sed 's/ /, /g'); [ -n "$a" ] && echo "Address = $a"
+	for pair in mtu:MTU awg_jc:Jc awg_jmin:Jmin awg_jmax:Jmax awg_s1:S1 awg_s2:S2 awg_s3:S3 awg_s4:S4 \
+		awg_h1:H1 awg_h2:H2 awg_h3:H3 awg_h4:H4 awg_i1:I1 awg_i2:I2 awg_i3:I3 awg_i4:I4 awg_i5:I5 \
+		awg_header_protection_key:HeaderProtectionKey awg_content_padding_addition:ContentPaddingAddition \
+		awg_rekey_after_time:RekeyAfterTime awg_rekey_timeout:RekeyTimeout awg_reject_after_time:RejectAfterTime \
+		awg_keepalive_timeout:KeepaliveTimeout awg_max_handshake_attempts:MaxHandshakeAttempts; do
+		v=$(g ${pair%%:*}); [ -n "$v" ] && echo "${pair#*:} = $v"
+	done
+	for pair in awg_random_trailers:RandomTrailers awg_disable_cookies:DisableCookies; do
+		v=$(g ${pair%%:*}); [ -n "$v" ] && echo "${pair#*:} = $([ "$v" = 1 ] && echo on || echo off)"
+	done
+	for p in $(uci show network | sed -n "s/^network\.\([^.=]*\)=amneziawg_awg0$/\1/p"); do
+		gp() { uci -q get network.$p.$1; }
+		echo; echo "[Peer]"
+		echo "PublicKey = $(gp public_key)"
+		v=$(gp preshared_key); [ -n "$v" ] && echo "PresharedKey = $v"
+		v=$(gp allowed_ips | sed 's/ /, /g'); echo "AllowedIPs = ${v:-0.0.0.0/0}"
+		h=$(gp endpoint_host); [ -n "$h" ] && echo "Endpoint = $h:$(gp endpoint_port)"
+		v=$(gp persistent_keepalive); [ -n "$v" ] && echo "PersistentKeepalive = $v"
+	done
+}
+
+act_proxy_prepare() {
+	command -v sing-box >/dev/null && done_ok "sing-box уже установлен"
+	avail=$(df -k /overlay 2>/dev/null | awk 'NR==2{print $4}')
+	[ -n "$avail" ] && [ "$avail" -lt 25000 ] && fail "Мало места: нужно ~25 МБ, свободно $((avail/1024)) МБ"
+	echo installing > $PXST
+	bg "if $(pkg_cmd sing-box kmod-tun); then echo ready > $PXST; else echo failed > $PXST; fi"
+	done_ok "Устанавливаю sing-box, это займёт 1–2 минуты."
+}
+
+act_sb_apply() {
+	command -v sing-box >/dev/null || { rm -f $IN_SB; fail "Сначала установите поддержку протоколов (sing-box)"; }
+	[ -s $IN_SB ] || fail "Нет данных"
+	out=$(sing-box check -c $IN_SB 2>&1) || { rm -f $IN_SB; fail "sing-box не принял настройки: $(echo "$out" | tail -n1 | cut -c1-200)"; }
+	mkdir -p /etc/sing-box
+	mv $IN_SB /etc/sing-box/config.json
+	chmod 600 /etc/sing-box/config.json
+	uci -q get sing-box.main >/dev/null || uci set sing-box.main=sing-box
+	uci set sing-box.main.enabled='1'
+	uci set sing-box.main.user='root'
+	uci set sing-box.main.conffile='/etc/sing-box/config.json'
+	uci commit sing-box
+	if ! uci -q get network.vless >/dev/null; then
+		uci set network.vless=interface
+		uci set network.vless.proto='none'
+		uci set network.vless.device='sbtun'
+		uci commit network
+	fi
+	ensure_zone vless
+	bg "service sing-box enable; service sing-box restart; sleep 3; /etc/init.d/network reload; sleep 4; [ -x $CH ] && $CH check"
+	done_ok "Подключаюсь…"
+}
+
+act_sb_stop() {
+	uci -q get sing-box.main >/dev/null && { uci set sing-box.main.enabled='0'; uci commit sing-box; }
+	bg "service sing-box stop; service sing-box disable; [ -x $CH ] && $CH check"
+	done_ok
+}
+
+act_sub_fetch() {
+	url="$1"
+	echo "$url" | grep -Eq '^https?://[^[:space:]"]+$' || fail "Неверный адрес подписки"
+	rm -f $SUBF
+	if command -v uclient-fetch >/dev/null; then
+		uclient-fetch -q -T 20 -U 'v2rayN/7.0' -O $SUBF "$url" 2>/dev/null
+	else
+		wget -q -T 20 -O $SUBF "$url" 2>/dev/null
+	fi
+	[ -s $SUBF ] || fail "Не удалось скачать подписку. Проверьте адрес; если сайт подписки заблокирован, он может быть недоступен с роутера напрямую."
+	[ "$(wc -c < $SUBF)" -le 1048576 ] || { rm -f $SUBF; fail "Подписка слишком большая"; }
+	done_ok
+}
+
+# ---------------- устройства ----------------
+act_devices() {
+	json_init
+	json_add_boolean ok 1
+	json_add_array devices
+	ip neigh show dev br-lan 2>/dev/null > /tmp/easy-neigh
+	{
+		awk '{print $3"|"$2"|"$4}' /tmp/dhcp.leases 2>/dev/null
+		awk '$2=="lladdr"{print $1"|"$3"|"}' /tmp/easy-neigh
+	} | awk -F'|' '!seen[$1]++' > /tmp/easy-devs
+	while IFS='|' read -r ip mac name; do
+		case "$ip" in *:*) continue;; esac
+		state=$(awk -v ip="$ip" '$1==ip{print $NF}' /tmp/easy-neigh)
+		json_add_object ""
+		json_add_string ip "$ip"
+		json_add_string mac "$mac"
+		[ "$name" = "*" ] && name=""
+		json_add_string name "$name"
+		json_add_string state "$state"
+		json_close_object
+	done < /tmp/easy-devs
+	json_close_array
+	json_dump
+	rm -f /tmp/easy-neigh /tmp/easy-devs
+}
+
+# ---------------- подключение к интернету ----------------
+usb_ready() { pkg_has kmod-usb-net-rndis; }
+
+act_wan_get() {
+	json_init
+	json_add_boolean ok 1
+	json_add_string mode "$(get_mode)"
+	json_add_string pppoe_user "$(uci -q get network.wan.username)"
+	json_add_string wifi_ssid "$(uci -q get wireless.easy_sta.ssid)"
+	json_add_string result "$(cat $RES 2>/dev/null)"
+	json_add_boolean usb_ready "$(usb_ready && echo 1 || echo 0)"
+	json_add_string usb_state "$(cat $USBST 2>/dev/null)"
+	json_dump
+}
+
+wan_zone_add() {
+	z=$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n1)
+	[ -n "$z" ] || return
+	uci show firewall.$z.network 2>/dev/null | grep -q "'$1'" || uci add_list firewall.$z.network="$1"
+}
+
+act_wan_set() {
+	mode="$1"; shift
+	mkdir -p $BAK
+	cp /etc/config/network /etc/config/wireless /etc/config/firewall $BAK/
+
+	cable_on()  { uci -q delete network.wan.auto; uci -q delete network.wan6.auto; }
+	cable_off() { uci set network.wan.auto='0'; uci set network.wan6.auto='0'; }
+	wifi_off()  { uci -q get wireless.easy_sta >/dev/null && uci set wireless.easy_sta.disabled='1'
+	              uci -q get network.wwan >/dev/null && uci set network.wwan.auto='0'; }
+	usb_off()   { uci -q get network.usbwan >/dev/null && uci set network.usbwan.auto='0'; }
+
+	case "$mode" in
+	dhcp)
+		wifi_off; usb_off; cable_on
+		uci set network.wan.proto='dhcp'
+		uci -q delete network.wan.username; uci -q delete network.wan.password
+		down="wwan usbwan"; up="wan wan6" ;;
+	pppoe)
+		[ -n "$1" ] && [ -n "$2" ] || fail "Укажите логин и пароль от провайдера"
+		wifi_off; usb_off; cable_on
+		uci set network.wan.proto='pppoe'
+		uci set network.wan.username="$1"
+		uci set network.wan.password="$2"
+		down="wwan usbwan"; up="wan wan6" ;;
+	wifi)
+		radio="$1"; ssid="$2"; enc="$3"; key="$4"
+		[ "$(uci -q get wireless.$radio)" = wifi-device ] || fail "Неизвестный радиомодуль"
+		[ ${#ssid} -ge 1 ] && [ ${#ssid} -le 32 ] || fail "Не выбрана сеть"
+		case "$enc" in
+			none) ;;
+			psk|psk2|psk-mixed|sae|sae-mixed)
+				[ ${#key} -ge 8 ] && [ ${#key} -le 63 ] || fail "Пароль Wi-Fi: от 8 до 63 символов" ;;
+			*) fail "Этот тип защиты сети не поддерживается" ;;
+		esac
+		cable_off; usb_off
+		uci set network.wwan=interface
+		uci set network.wwan.proto='dhcp'
+		uci -q delete network.wwan.auto
+		uci set wireless.easy_sta=wifi-iface
+		uci set wireless.easy_sta.device="$radio"
+		uci set wireless.easy_sta.mode='sta'
+		uci set wireless.easy_sta.network='wwan'
+		uci set wireless.easy_sta.ssid="$ssid"
+		uci set wireless.easy_sta.encryption="$enc"
+		if [ "$enc" = none ]; then uci -q delete wireless.easy_sta.key; else uci set wireless.easy_sta.key="$key"; fi
+		uci -q delete wireless.easy_sta.disabled
+		uci -q delete wireless.$radio.disabled
+		wan_zone_add wwan
+		down="wan wan6 usbwan"; up="wwan" ;;
+	usb)
+		usb_ready || fail "Сначала нажмите «Подготовить USB» — нужны драйверы"
+		wifi_off; cable_off
+		uci set network.usbwan=interface
+		uci set network.usbwan.proto='dhcp'
+		uci set network.usbwan.device='usb0'
+		uci -q delete network.usbwan.auto
+		wan_zone_add usbwan
+		down="wan wan6 wwan"; up="usbwan" ;;
+	*) fail "Неизвестный тип подключения" ;;
+	esac
+
+	uci commit network; uci commit wireless; uci commit firewall
+	echo pending > $RES
+	cmd="for i in $down; do ifdown \$i; done; /etc/init.d/network reload; wifi reload; service firewall reload;"
+	cmd="$cmd for i in $up; do ifup \$i; done; ok=0; for n in 1 2 3 4 5 6 7 8 9; do sleep 10;"
+	cmd="$cmd if ping -c1 -W3 77.88.8.8 || ping -c1 -W3 1.1.1.1; then ok=1; break; fi; done;"
+	cmd="$cmd if [ \$ok = 1 ]; then echo ok > $RES; else cp $BAK/network $BAK/wireless $BAK/firewall /etc/config/;"
+	cmd="$cmd /etc/init.d/network reload; wifi reload; service firewall reload; echo reverted > $RES; fi"
+	bg "$cmd"
+	done_ok "Переключаюсь. Если за 1,5 минуты интернет не появится, верну прежние настройки."
+}
+
+act_usb_prepare() {
+	usb_ready && done_ok "Драйверы уже установлены"
+	echo installing > $USBST
+	bg "if $(pkg_cmd kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm); then echo ready > $USBST; else echo failed > $USBST; fi"
+	done_ok "Устанавливаю драйверы, это займёт минуту."
+}
+
+act_reboot() { /usr/bin/python3 -B -c 'import sys;sys.path.insert(0,"/usr/libexec/er16");from monitor import logone;logone("system","Запрошена перезагрузка из панели")' 2>/dev/null; bg "reboot"; done_ok "Роутер перезагружается, это займёт около минуты."; }
+
+
+# ---------------- протокол (Xray / AmneziaWG / прокси / выкл) ----------------
+PROTO=/etc/split/proto.sh
+XPROBE=/tmp/xray-probe
+XLOG=/tmp/xray-access.log
+DNSLOG=/tmp/dnsmasq.log
+
+proto_get() { if [ -x $PROTO ]; then $PROTO get; else echo legacy; fi; }
+
+XSUB=/etc/xray-tp/sub.sh
+XMAP=/etc/xray-tp/servers.map
+XSTATE=/tmp/xsub-state
+
+# фоновая проверка серверов Xray не чаще раза в 3 минуты
+xprobe_kick() {
+	[ -x $XSUB ] || return 0
+	ts=$(cat /tmp/xray-probe.list.ts 2>/dev/null); now=$(date +%s)
+	[ -n "$ts" ] && [ $((now - ts)) -lt 180 ] && return 0
+	[ -f /tmp/xray-probe.lock ] && [ $((now - $(date -r /tmp/xray-probe.lock +%s 2>/dev/null || echo 0))) -lt 120 ] && return 0
+	touch /tmp/xray-probe.lock
+	( $XSUB probe; rm -f /tmp/xray-probe.lock ) </dev/null >/dev/null 2>&1 &
+}
+xname() { [ -n "$1" ] && awk -F'\t' -v t="$1" '$1==t{print $7; exit}' $XMAP 2>/dev/null; }
+
+add_proto_status() {
+	p=$(proto_get)
+	json_add_string proto "$p"
+	json_add_boolean xray_present "$([ -x /etc/init.d/xray-tp ] && command -v xray >/dev/null && echo 1 || echo 0)"
+	json_add_boolean xray_running "$(pidof xray >/dev/null && echo 1 || echo 0)"
+	sel=$(cat /etc/xray-tp/server 2>/dev/null || echo auto)
+	json_add_string xray_server "$sel"
+	json_add_string xray_server_name "$(xname "$sel")"
+	json_add_string last_proto "$(cat /etc/split/last-proto 2>/dev/null || echo xray)"
+	json_add_boolean awg_ready "$([ -x $CH ] && uci -q get network.awg0 >/dev/null && echo 1 || echo 0)"
+	json_add_boolean proxy_ready "$([ -x $CH ] && uci -q get network.vless >/dev/null && echo 1 || echo 0)"
+	json_add_int xray_servers "$(wc -l < $XMAP 2>/dev/null || echo 0)"
+	json_add_int xray_alive "$(awk '$2>0' $XPROBE.list 2>/dev/null | wc -l)"
+	ts=$(cat $XPROBE.list.ts 2>/dev/null || echo 0)
+	json_add_int probe_age $(( $(date +%s) - ts ))
+	# какой сервер реально вёз трафик последним
+	last=$(tail -n 300 $XLOG 2>/dev/null | grep 'tproxy-in' | grep -oE '[px]-s[0-9]+-[0-9]+\]' | tail -n1 | tr -d ']')
+	json_add_string xray_last "$last"
+	json_add_string xray_last_name "$(xname "$last")"
+	lms=$(awk -v t="$last" '$1==t{print $2; exit}' $XPROBE.list 2>/dev/null)
+	json_add_int xray_last_ms "${lms:--2}"
+	json_add_string xsub_state "$(cat $XSTATE 2>/dev/null)"
+	[ "$p" = xray ] && xprobe_kick
+}
+
+act_proto() {
+	[ -x $PROTO ] || fail "Переключатель протоколов не установлен (запустите setup-xray.sh)"
+	case "$1" in
+		xray)  [ -x /etc/init.d/xray-tp ] || fail "Xray не установлен" ;;
+		awg)   [ -x $CH ] && uci -q get network.awg0 >/dev/null || fail "Сначала добавьте конфиг AmneziaWG ниже" ;;
+		proxy) [ -x $CH ] && uci -q get network.vless >/dev/null || fail "Сначала добавьте и включите прокси ниже" ;;
+		off) ;;
+		*) fail "Неизвестный протокол" ;;
+	esac
+	[ "$1" != off ] && echo "$1" > /etc/split/last-proto
+	echo "$1" > /etc/split/proto
+	rm -f $XPROBE
+	bg "$PROTO set $1"
+	done_ok
+}
+
+# включить/выключить целиком: выкл <-> последний протокол
+act_power() {
+	[ -x $PROTO ] || { act_vpn "$1"; return; }
+	case "$1" in
+		off) act_proto off ;;
+		on)  l=$(cat /etc/split/last-proto 2>/dev/null)
+		     [ -n "$l" ] || { [ -x /etc/init.d/xray-tp ] && l=xray || l=awg; }
+		     act_proto "$l" ;;
+		*) fail "Неизвестная команда" ;;
+	esac
+}
+
+act_xsrv() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	echo "$1" | grep -Eq '^(auto|[px]-s[0-9]+-[0-9]+)$' || fail "Неизвестный сервер"
+	out=$($XSUB select "$1" 2>&1) || fail "${out:-Не удалось переключить сервер}"
+	done_ok
+}
+act_xprobe() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	rm -f $XPROBE.list.ts; xprobe_kick
+	done_ok "Проверяю серверы, это до минуты…"
+}
+act_xsubs() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	$XSUB list 2>/dev/null || fail "Не удалось прочитать список серверов"
+}
+# долгие операции с подписками - в фоне, состояние в $XSTATE
+xsub_bg() {
+	[ "$(cut -d: -f1 $XSTATE 2>/dev/null)" = busy ] && fail "Подождите, предыдущая операция ещё идёт"
+	echo "busy:$1" > $XSTATE
+	( if out=$(eval "$2" 2>&1); then echo "ok:$1" > $XSTATE; else echo "err:$(echo "$out" | tail -n1 | tr -d '\n' | cut -c1-200)" > $XSTATE; fi
+	  rm -f $XPROBE.list.ts; $XSUB probe ) </dev/null >/dev/null 2>&1 &
+	done_ok
+}
+act_xsub_add() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	[ -n "$1" ] || fail "Вставьте ссылку от провайдера"
+	[ ${#1} -lt 65000 ] || fail "Слишком длинный текст"
+	printf '%s\n' "$1" > /tmp/xsub-input
+	xsub_bg "Подписка добавлена" "$XSUB add-file /tmp/xsub-input"
+}
+act_xsub_update() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	case "$1" in ""|s[0-9]*) ;; *) fail "Нет такой подписки" ;; esac
+	xsub_bg "Подписки обновлены" "$XSUB update $1"
+}
+act_xsub_del() {
+	[ -x $XSUB ] || fail "Xray не установлен"
+	echo "$1" | grep -Eq '^s[0-9]+$' || fail "Нет такой подписки"
+	out=$($XSUB del "$1" 2>&1) || fail "${out:-Не удалось удалить}"
+	done_ok
+}
+
+trim_log() { [ -f "$1" ] && [ "$(wc -c < "$1")" -gt 1500000 ] && { tail -n 4000 "$1" > "$1.t" && cat "$1.t" > "$1"; rm -f "$1.t"; }; return 0; }
+act_trimlogs() { trim_log $XLOG; trim_log $DNSLOG; done_ok; }
+
+# ---------------- соединения устройств ----------------
+# Xray: журнал соединений (кто, куда, через какой сервер).
+# AmneziaWG/прокси/выкл: таблица conntrack, путь определяется по адресу ответа.
+# Имена сайтов: журнал DNS-запросов dnsmasq (IP -> последнее имя, которое в него разрешилось).
+act_conns() {
+	trim_log $XLOG; trim_log $DNSLOG
+	p=$(proto_get)
+	T=/tmp/easy-conns; mkdir -p $T
+	awk '{n=$4; if(n=="*") n=""; print $3, n}' /tmp/dhcp.leases 2>/dev/null > $T/names
+	# IP -> имя сайта
+	tail -n 6000 $DNSLOG 2>/dev/null | awk '
+		/ query\[(A|AAAA)\] / { for(i=1;i<=NF;i++) if($i ~ /^query\[/) { cur=$(i+1); break } next }
+		/ (reply|cached) .* is [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { ip=$NF; nm=cur
+			for(i=1;i<=NF;i++) if($i=="reply"||$i=="cached") { if(cur=="") nm=$(i+1); break }
+			if(nm!="") m[ip]=nm }
+		END { for(ip in m) print ip, m[ip] }' > $T/dns
+	awg_ip=$(ip -4 -o addr show dev awg0 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+	sb_ip=$(ip -4 -o addr show dev sbtun 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+	lan=$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4; exit}')
+	lanpfx=$(echo "$lan" | awk -F'[./]' '{print $1"."$2"."$3"."}')
+	if [ "$p" = xray ]; then
+		tail -n 2500 $XLOG 2>/dev/null | grep 'tproxy-in' | awk '
+			{ split($2,tm,"."); src=$4; sub(/^(tcp|udp):/,"",src); sub(/:[0-9]+$/,"",src)
+			  dst=$6; t=dst; sub(/:.*/,"",t); sub(/^(tcp|udp):/,"",dst)
+			  port=dst; sub(/.*:/,"",port); host=dst; sub(/:[0-9]+$/,"",host)
+			  out=$NF; sub(/\]$/,"",out); if(out=="blackhole"||out=="block") out="block"
+			  print src, host, port, t, out, tm[1] }' > $T/raw
+	else
+		awk -v awg="$awg_ip" -v sb="$sb_ip" -v pfx="$lanpfx" -v mode="$p" '
+			$1=="ipv4" { proto=$3; s=""; d=""; dp=""; rd=""; n=0
+			  for(i=4;i<=NF;i++) {
+			    if($i ~ /^src=/ && s=="") s=substr($i,5)
+			    else if($i ~ /^dst=/) { n++; if(n==1) d=substr($i,5); else if(n==2) rd=substr($i,5) }
+			    else if($i ~ /^dport=/ && dp=="") dp=substr($i,7)
+			  }
+			  if(index(s,pfx)!=1 || index(d,pfx)==1) next
+			  if(d ~ /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|22[4-9]\.|23[0-9]\.|255\.)/) next
+			  via="direct"; if(awg!="" && rd==awg) via="awg"; else if(sb!="" && rd==sb) via="proxy"
+			  print s, d, dp, proto, via, "" }' /proc/net/nf_conntrack 2>/dev/null > $T/raw
+	fi
+	# сводка: устройство + сайт + порт + путь -> число соединений, последнее время
+	awk -v pfx="$lanpfx" '
+		FILENAME==ARGV[1] { name[$1]=$2; next }
+		FILENAME==ARGV[2] { dns[$1]=$2; next }
+		{ host=$2; if(host ~ /^[0-9.]+$/ && (host in dns)) host=dns[host]
+		  k=$1 SUBSEP host SUBSEP $3 SUBSEP $5
+		  if(!(k in cnt)) { ord[++N]=k; tp[k]=$4 }
+		  cnt[k]++; last[k]=$6; seq[k]=NR }
+		END {
+		  for(i=1;i<=N;i++) { k=ord[i]; split(k,f,SUBSEP)
+		    nm=name[f[1]]; gsub(/["\\]/,"",nm); h=f[2]; gsub(/["\\]/,"",h)
+		    printf "%d\t{\"d\":\"%s\",\"n\":\"%s\",\"h\":\"%s\",\"p\":\"%s\",\"t\":\"%s\",\"v\":\"%s\",\"c\":%d,\"l\":\"%s\"}\n", \
+		      seq[k], f[1], nm, h, f[3], tp[k], f[4], cnt[k], last[k] } }' $T/names $T/dns $T/raw \
+		| sort -rn | head -n 400 | cut -f2- > $T/out
+	printf '{"ok":true,"proto":"%s","dns":%s,"items":[' "$p" "$([ -s $DNSLOG ] && echo true || echo false)"
+	sed '$!s/$/,/' $T/out
+	printf ']}\n'
+	rm -rf $T
+}
+
+
+# ---------------- мониторинг ресурсов ----------------
+# загрузка ЦП считается по разнице /proc/stat между двумя запросами (без ожидания)
+cpu_sample() { awk '/^cpu/ { idle=$5+$6; tot=0; for(i=2;i<=NF;i++) tot+=$i; print $1, tot, idle }' /proc/stat; }
+act_sysinfo() {
+	P=/tmp/easy-cpu.prev; cur=$(cpu_sample)
+	if [ ! -s $P ] || [ $(( $(date +%s) - $(date -r $P +%s 2>/dev/null || echo 0) )) -gt 30 ]; then
+		echo "$cur" > $P; sleep 1; cur=$(cpu_sample)
+	fi
+	cpus=$(printf '%s\n' "$cur" | awk 'NR==FNR { pt[$1]=$2; pi[$1]=$3; next }
+		{ dt=$2-pt[$1]; di=$3-pi[$1]; u=(dt>0)? int((dt-di)*1000/dt)/10 : 0; if(u<0)u=0
+		  printf "%s%s", (c++ ? "," : ""), u }' $P -)
+	echo "$cur" > $P
+	# температура: самая горячая зона
+	temp=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -n1)
+	[ -n "$temp" ] || temp=0
+	# процессор
+	cores=$(grep -c '^processor' /proc/cpuinfo)
+	cpumodel=$(ubus call system board 2>/dev/null | jsonfilter -e '@.system' 2>/dev/null)
+	[ -n "$cpumodel" ] || cpumodel=$(awk -F': ' '/model name|Hardware/{print $2; exit}' /proc/cpuinfo)
+	mhz=$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)
+	board=$(ubus call system board 2>/dev/null)
+	model=$(echo "$board" | jsonfilter -e '@.model' 2>/dev/null)
+	rel=$(echo "$board" | jsonfilter -e '@.release.description' 2>/dev/null)
+	kern=$(uname -r)
+	# память (kB)
+	eval "$(awk '/^MemTotal:/{print "mt="$2} /^MemAvailable:/{print "ma="$2} /^MemFree:/{print "mf="$2} /^Buffers:/{print "mb="$2} /^Cached:/{print "mc="$2} /^SwapTotal:/{print "st="$2} /^SwapFree:/{print "sf="$2}' /proc/meminfo)"
+	load=$(cut -d' ' -f1-3 /proc/loadavg)
+	up=$(cut -d. -f1 /proc/uptime)
+	ct=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+	ctmax=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+	# флеш и накопители (kB)
+	disks=$(df -k 2>/dev/null | awk 'NR>1 && ($6=="/overlay" || ($6=="/" && $1 !~ /^overlay/) || $6=="/rom" || $6 ~ /^\/mnt\// || $6=="/tmp") {
+		gsub(/"/,"",$1); printf "%s{\"dev\":\"%s\",\"mnt\":\"%s\",\"total\":%d,\"used\":%d,\"free\":%d}", (c++?",":""), $1, $6, $2, $3, $4 }')
+	ovsrc=$(df -k /overlay 2>/dev/null | awk 'NR==2{print $1}')
+	# тяжёлые процессы по памяти
+	procs=$(for d in /proc/[0-9]*; do
+		r=$(awk '/^VmRSS:/{print $2}' $d/status 2>/dev/null); [ -n "$r" ] || continue
+		n=$(cat $d/comm 2>/dev/null); echo "$r ${d#/proc/} $n"
+	done | sort -rn | head -n 6 | awk '{n=$3; for(i=4;i<=NF;i++) n=n" "$i; gsub(/["\\]/,"",n); printf "%s{\"pid\":%d,\"name\":\"%s\",\"rss\":%d}", (c++?",":""), $2, n, $1}')
+	printf '{"ok":true,"model":"%s","release":"%s","kernel":"%s","cpu_model":"%s","cores":%d,"mhz":%d,' \
+		"$(jesc "$model")" "$(jesc "$rel")" "$(jesc "$kern")" "$(jesc "$cpumodel")" "${cores:-1}" "$(( ${mhz:-0} / 1000 ))"
+	printf '"cpu":[%s],"temp":%d,"load":"%s","uptime":%d,' "$cpus" "$(( temp / 1000 ))" "$load" "$up"
+	printf '"mem":{"total":%d,"avail":%d,"free":%d,"buffers":%d,"cached":%d,"swap_total":%d,"swap_free":%d},' \
+		"${mt:-0}" "${ma:-0}" "${mf:-0}" "${mb:-0}" "${mc:-0}" "${st:-0}" "${sf:-0}"
+	printf '"conntrack":%d,"conntrack_max":%d,"overlay_dev":"%s","disks":[%s],"procs":[%s]}\n' \
+		"$ct" "$ctmax" "$(jesc "$ovsrc")" "$disks" "$procs"
+}
+
+
+# ---------------- устройства (easydev) и локальная сеть ----------------
+EDEV=/usr/libexec/easydev
+act_dev() {   # dev <команда> ...
+	[ -x $EDEV ] || fail "Модуль устройств не установлен"
+	c=$1; shift
+	case "$c" in
+		list|detail|save|forget|kick|fwd_add|fwd_del) $EDEV "$c" "$@" ;;
+		oui_update) ( $EDEV oui_update >/tmp/easydev-oui.log 2>&1 ) </dev/null >/dev/null 2>&1 &
+		            done_ok "Скачиваю базу производителей, это около минуты…" ;;
+		*) fail "Неизвестная команда" ;;
+	esac
+}
+act_lan_get() {
+	ipa=$(uci -q get network.lan.ipaddr | awk '{print $1}'); mask=$(uci -q get network.lan.netmask)
+	case "$ipa" in */*) p=${ipa#*/}; ipa=${ipa%/*}; mask=$(awk -v p="$p" 'BEGIN{m=""; for(i=0;i<4;i++){b=(p>=8)?8:(p>0?p:0); p-=b; v=256-2^(8-b); if(b==0)v=0; m=m (i?".":"") v} print m}');; esac
+	json_init; json_add_boolean ok 1
+	json_add_string ip "$ipa"; json_add_string mask "${mask:-255.255.255.0}"
+	json_add_string start "$(uci -q get dhcp.lan.start || echo 100)"
+	json_add_string limit "$(uci -q get dhcp.lan.limit || echo 150)"
+	json_add_string leasetime "$(uci -q get dhcp.lan.leasetime || echo 12h)"
+	json_add_boolean dhcp_on "$([ "$(uci -q get dhcp.lan.ignore)" = 1 ] && echo 0 || echo 1)"
+	json_dump
+}
+act_lan_set() {   # ip mask start limit leasetime
+	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "Неверный адрес роутера"
+	echo "$2" | grep -Eq '^255\.(255|254|252|248|240|224|192|128|0)\.(255|254|252|248|240|224|192|128|0)\.(255|254|252|248|240|224|192|128|0)$' || fail "Неверная маска"
+	echo "$3" | grep -Eq '^[0-9]{1,3}$' && [ "$3" -ge 2 ] && [ "$3" -le 253 ] || fail "Начало диапазона: от 2 до 253"
+	echo "$4" | grep -Eq '^[0-9]{1,3}$' && [ "$4" -ge 1 ] && [ "$4" -le 253 ] || fail "Количество адресов: от 1 до 253"
+	echo "$5" | grep -Eq '^[0-9]+[mhd]$' || fail "Срок аренды, например 12h"
+	old=$(uci -q get network.lan.ipaddr | awk '{print $1}'); old=${old%/*}
+	case "$(uci -q get network.lan.ipaddr)" in
+		*/*) p=$(echo "$2" | awk -F. '{n=0; for(i=1;i<=4;i++){v=$i; while(v>0){n+=v%2; v=int(v/2)}} print n}'); uci set network.lan.ipaddr="$1/$p" ;;
+		*) uci set network.lan.ipaddr="$1"; uci set network.lan.netmask="$2" ;;
+	esac
+	uci set dhcp.lan.start="$3"; uci set dhcp.lan.limit="$4"; uci set dhcp.lan.leasetime="$5"
+	uci commit dhcp
+	if [ "$1" != "$old" ]; then
+		uci commit network
+		bg "/etc/init.d/network reload; /etc/init.d/dnsmasq restart"
+		done_ok "Адрес роутера меняется на $1"
+	fi
+	uci commit network
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	done_ok
+}
+
+# ---------------- диспетчер ----------------
+a="$1"; [ $# -gt 0 ] && shift
+W=/tmp/awg11
+P=/etc/easyui/primary
+mkdir -p "$W"
+case "$a" in
+center17)
+  case "$1" in info|ai|probe|mode|personal|save|chunk|check|install|rollback) exec /usr/bin/python3 -B /usr/libexec/er16/center.py "$1" "$2" ;; *) fail "Нет такого раздела" ;; esac ;;
+er16) exec /usr/bin/python3 -B /usr/libexec/er16/vault.py "$@" ;;
+monitor164)
+  case "$1" in
+    live) [ -d /tmp/er164 ] && touch /tmp/er164/watch; [ -s /tmp/er164/live ] && exec cat /tmp/er164/live || fail "Мониторинг запускается" ;;
+    peek) [ -s /tmp/er164/live ] && exec cat /tmp/er164/live || fail "Мониторинг запускается" ;;
+    report|events|read|prefs|save|restart|services|integrity) exec /usr/bin/python3 -B /usr/libexec/er16/monitor.py "$@" ;;
+    *) fail "Нет такого раздела" ;;
+  esac ;;
+rebuild16) apply_ips && apply_domains && done_ok || fail "Правила не применены" ;;
+diag15)
+    case "$1" in
+      snapshot|history|start|status|cancel|save|device|mtu_confirm) exec /usr/bin/python3 -B /usr/libexec/diag15/diag15.py "$@" ;;
+      clear_dns) [ "$2" = confirm ] && killall -HUP dnsmasq && done_ok; fail "Кэш не очищен" ;;
+      *) fail "Нет такого теста" ;;
+    esac ;;
+  mtu151)
+    case "$1" in
+      info|detail|cancel|start|settings) exec /usr/bin/python3 -B /usr/libexec/mtu151/control151.py "$@" ;;
+      *) fail "Неизвестный параметр" ;;
+    esac ;;
+  stats14) exec /usr/libexec/awg11/stats14 "$@" ;;
+  auto_info|auto_edit|auto_batch)
+    umask 077
+    M=/usr/libexec/awg11/monitor.uc
+    case "$a" in
+      auto_info) ucode "$M" info ;;
+      auto_edit) exec 8>"$W/mutex"; flock -n 8 || fail "Повторите через несколько секунд"; ucode "$M" edit "$@" ;;
+      auto_batch) exec 7>"$W/joblock"; flock 7; ucode "$M" batch "$1" ;;
+    esac
+    exit 0 ;;
+  auto_set|vpn_put|awg_apply|awg_clear|proto|vpn|channel)
+    if [ "$AWG_AUTO" = 1 ]; then
+        IN_AWG="$W/lines"
+    else
+        exec 8>"$W/mutex"
+        flock -n 8 || fail "Идёт переключение, повторите через несколько секунд"
+        if [ "$a" = auto_set ]; then
+            if [ "$1" = off ]; then
+                rm -f "$P"
+            else
+                echo "$1" | grep -Eq '^[a-zA-Z0-9_-]+$' && jsonfilter -i "$VPNDB" -e '@.awg[*].id' | grep -Fxq -e "$1" || fail "Выберите основной профиль"
+                printf '%s' "$1" > "$P.tmp" && mv "$P.tmp" "$P" || fail "Не удалось сохранить"
+            fi
+            rm -f "$W/check" "$W/recovered" "$W/fails" "$W/retry"
+            done_ok
+        fi
+        if [ "$a" = awg_apply ] || [ "$a" = awg_clear ]; then
+            cut -d. -f1 /proc/uptime >"$W/switched"
+            rm -f "$W/check" "$W/recovered" "$W/fails" "$W/retry"
+        fi
+    fi ;;
+esac
+case "$a" in
+	status)       act_status ;;
+	vpn)          act_vpn "$@" ;;
+	channel)      act_channel "$@" ;;
+	sites)        act_sites ;;
+	site_add)     act_site_add "$@" ;;
+	site_del)     act_site_del "$@" ;;
+	wifi_info)    act_wifi_info ;;
+	wifi_set)     act_wifi_set "$@" ;;
+	wifi_radios)  act_wifi_radios "$@" ;;
+	hwoffload)    act_hwoffload "$@" ;;
+	vpn_get)      act_vpn_get ;;
+	vpn_put)      act_vpn_put ;;
+	awg_apply)    act_awg_apply "$@" ;;
+	awg_clear)    act_awg_clear ;;
+	proxy_prepare) act_proxy_prepare ;;
+	sb_apply)     act_sb_apply ;;
+	sb_stop)      act_sb_stop ;;
+	sub_fetch)    act_sub_fetch "$@" ;;
+	wifi_scan)    act_wifi_scan ;;
+	devices)      act_devices ;;
+	wan_get)      act_wan_get ;;
+	wan_set)      act_wan_set "$@" ;;
+	usb_prepare)  act_usb_prepare ;;
+	reboot)       act_reboot ;;
+	proto)        act_proto "$@" ;;
+	power)        act_power "$@" ;;
+	xsrv)         act_xsrv "$@" ;;
+	xsubs)        act_xsubs ;;
+	xsub_add)     act_xsub_add "$@" ;;
+	xsub_update)  act_xsub_update "$@" ;;
+	xsub_del)     act_xsub_del "$@" ;;
+	xprobe)       act_xprobe ;;
+	conns)        act_conns ;;
+	sysinfo)      act_sysinfo ;;
+	dev)          act_dev "$@" ;;
+	lan_get)      act_lan_get ;;
+	lan_set)      act_lan_set "$@" ;;
+	trimlogs)     act_trimlogs ;;
+	*)            fail "Неизвестное действие" ;;
+esac
