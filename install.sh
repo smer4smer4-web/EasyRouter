@@ -104,7 +104,7 @@ case "$edition" in
  *) die "Неизвестный пакет";;
 esac
 cd "$work"
-wget -O app.tgz "https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/release/$edition.tgz" || die "Не удалось получить пакет с GitHub"
+wget -O app.tgz "https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/release/$edition.tgz?v=$expected" || die "Не удалось получить пакет с GitHub"
 echo "$expected  app.tgz" | sha256sum -c - || die "Ошибка SHA-256. Повторите с актуальным install.sh"
 tar xzf app.tgz
 cd EasyRouter

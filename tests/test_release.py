@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as td:
    with tempfile.TemporaryDirectory() as wd:
     src=Path(wd,'payload')
     src.write_bytes(b'bad' if damage else Path('release',edition+'.tgz').read_bytes())
-    s='set -eu\nwork=$PWD\ndie(){ exit 19; }\nwget(){ test "$3" = "https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/release/$edition.tgz" && cp payload "$2"; }\nedition='+edition+'\n'+fetch
+    s='set -eu\nwork=$PWD\ndie(){ exit 19; }\nwget(){ test "$3" = "https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/release/$edition.tgz?v=$expected" && cp payload "$2"; }\nedition='+edition+'\n'+fetch
     if not shutil.which("sha256sum",path=env["PATH"]):
      helper=Path(wd,'verify.py')
      helper.write_text("import sys,hashlib,pathlib\nlines=sys.stdin if sys.argv[1]=='-' else open(sys.argv[1])\nfor line in lines:\n h,p=line.strip().split('  ',1)\n if hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()!=h:sys.exit(1)\n")
@@ -56,3 +56,34 @@ with tempfile.TemporaryDirectory() as td:
     assert proc.returncode==(19 if damage else 0),(edition,proc.stderr[:300])
     if damage:assert not Path(wd,'EasyRouter').exists()
  print('Preservation, downloads and corrupt archives OK')
+
+entry=Path('get').read_text('utf8')
+assert 'wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh\n' in Path('README.md').read_text('utf8')
+subprocess.run([sh,'-n'],input=entry.encode(),env=env,check=True)
+with tempfile.TemporaryDirectory() as td:
+ d=Path(td)
+ mock='echo "\x24{1:-install}" > ../ran\n'
+ (d/'installer').write_text(mock,newline='\n')
+ (d/'manifest').write_text(sha(mock.encode())+'  install.sh\n',newline='\n')
+ pre="""wget(){
+ case "$3" in
+  */SHA256SUMS?t=*) cp ../manifest "$2";;
+  */install.sh?v=*) cp ../installer "$2";;
+  *) return 1;;
+ esac
+}
+"""
+ if not shutil.which("sha256sum",path=env["PATH"]):
+  (d/'verify.py').write_text("import sys,hashlib,pathlib\nh=sys.stdin.read().split()[0]\nsys.exit(hashlib.sha256(pathlib.Path('install.sh').read_bytes()).hexdigest()!=h)\n")
+  pre+='sha256sum(){ "'+Path(sys.executable).as_posix()+'" ../verify.py; }\n'
+ entry=entry.replace('/tmp/easy-get.', '"$PWD"/easy-get.').replace("trap 'rm -f","trap 'cd ..; rm -f")
+ for op in ('install','plan','check','verify','broken','truncated'):
+  if op=='broken':(d/'installer').write_text('echo broken > ../ran\n')
+  cmd=pre+(entry if op!='truncated' else entry.rsplit('}',1)[0])
+  r=subprocess.run([sh,'-s','--']+([] if op=='install' else [op]),cwd=d,input=cmd.encode(),capture_output=True,env=env)
+  if op in ('broken','truncated'):
+   assert r.returncode and not (d/'ran').exists(),r.stderr
+  else:
+   assert r.returncode==0 and (d/'ran').read_text().strip()==op,r.stderr
+   (d/'ran').unlink()
+ print('Stable URL, default install, diagnostics, bad digest and truncation OK')

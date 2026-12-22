@@ -2,13 +2,24 @@
 
 Одна команда для установки простой панели на роутер. Загрузчик определяет доступное место и оперативную память, сохраняет редакцию при обновлении и скачивает только выбранный пакет. Прошивка остаётся прежней. Это экспериментальная сборка. Проверены отдельные компоненты на Cudy TR3000 и сценарии на имитации. Проверка на других моделях и с реальным отказом VPN ещё нужна.
 
-## Установка одной командой
+## Установка и обновление одной командой
 
 Сохраните резервную копию OpenWrt через LuCI на компьютере. Подключитесь по кабелю и выполните в SSH от root. Пароль снимать не требуется. При установке могут перезапуститься сеть, DNS и rpcd.
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "e32de2b977b13509edca8965cb7be25d286d358a75567f3a490a7d3b0d8d8d5c  $f" | sha256sum -c -; sh "$f" install)
+wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh
 ~~~
+
+Команда остаётся одной и той же. При каждом запуске она получает текущую сборку из ветки main. Для обновления запустите её повторно. Фонового обновления нет. При одновременной публикации новой версии проверка может остановить установку. Тогда повторите команду через минуту.
+
+<details>
+<summary>Вариант с заранее указанной контрольной суммой install.sh для текущей сборки</summary>
+
+~~~sh
+(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "849a292452098c05ed768a88a3a3bf489dca7f9d1fa5f17d14fc06e5f05b5c7c  $f" | sha256sum -c -; sh "$f" install)
+~~~
+
+</details>
 
 Откройте IP роутера в браузере. Панель доступна в /easy/, стандартное меню в /cgi-bin/luci/. Войдите с паролем администратора. Для VPN нужен собственный профиль AmneziaWG. Не отправляйте ключи и резервные копии в GitHub.
 
@@ -30,26 +41,26 @@
 Узнать выбор без загрузки пакетов и изменения настроек
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "e32de2b977b13509edca8965cb7be25d286d358a75567f3a490a7d3b0d8d8d5c  $f" | sha256sum -c -; sh "$f" plan)
+wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh -s -- plan
 ~~~
 
 Проверить предпосылки без установки. В Mini возможна загрузка индексов пакетов.
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "e32de2b977b13509edca8965cb7be25d286d358a75567f3a490a7d3b0d8d8d5c  $f" | sha256sum -c -; sh "$f" check)
+wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh -s -- check
 ~~~
 
 Проверить после установки
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "e32de2b977b13509edca8965cb7be25d286d358a75567f3a490a7d3b0d8d8d5c  $f" | sha256sum -c -; sh "$f" verify)
+wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh -s -- verify
 ~~~
 
 ## Что меняется
 
 Полный вариант устанавливает Python, SQLite, AmneziaWG и dnsmasq-full, добавляет службы и задания cron. Mini хранит профили в /etc/config/network. Сеть и firewall меняются при настройке VPN. Пока обход включён, Mini блокирует пересылку IPv6 из LAN. DNS самого роутера остаётся прямым. Для AWG при отсутствии штатных пакетов проверяется подписанный индекс [2grey](https://github.com/2grey/awg-openwrt) под релиз и платформу. Для географической маршрутизации используется встроенный список российских IPv4-сетей. Обновление полного списка использует IPverse и IPdeny.
 
-Установка требует доверия к коду репозитория и поставщикам пакетов. Команда проверяет SHA-256 загрузчика, загрузчик проверяет SHA-256 архива. При несовпадении сумм получите актуальную команду из README. Сохраните путь к копии Backup. Откат файлов не удаляет зависимости.
+Установка требует доверия к коду репозитория и поставщикам пакетов. Короткая команда запускает get с GitHub по HTTPS. Он получает SHA-256 из того же репозитория и проверяет install.sh до запуска. Затем install.sh проверяет загруженный пакет. Эти проверки обнаруживают повреждение файлов, но не защищают от подмены самого репозитория. Сохраните путь к копии Backup. Откат файлов не удаляет зависимости.
 
 [Руководство по установке, VPN и откату](GUIDE.md) · [Установщик Windows](release/Install-EasyRouter.ps1) · [Исходники](src) · [Сборка и тесты](BUILD.md)
 

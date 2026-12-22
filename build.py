@@ -47,7 +47,7 @@ def build():
  fetch+=''' *) die "Неизвестный пакет";;
 esac
 cd "$work"
-wget -O app.tgz "BASE/release/$edition.tgz" || die "Не удалось получить пакет с GitHub"
+wget -O app.tgz "BASE/release/$edition.tgz?v=$expected" || die "Не удалось получить пакет с GitHub"
 echo "$expected  app.tgz" | sha256sum -c - || die "Ошибка SHA-256. Повторите с актуальным install.sh"'''.replace('BASE',base)
  script=assemble(fetch).encode()
  Path('install.sh').write_bytes(script)
@@ -56,10 +56,12 @@ echo "$expected  app.tgz" | sha256sum -c - || die "Ошибка SHA-256. Пов�
  offline=offline.replace('PAYLOADLINE',str(offline.count('\n')+1)).replace('DIGEST',digest(payload)).encode()+payload
  ps=source('windows.ps1').replace('PAYLOAD64',base64.b64encode(offline).decode()).replace('DIGEST',digest(offline))
  (dest/'Install-EasyRouter.ps1').write_text(ps,'utf-8-sig',newline='\r\n')
- names=[Path('install.sh')]+[dest/n for n in ('full.tgz','mini.tgz','compact.tgz','Install-EasyRouter.ps1')]
+ Path('get').write_text(source('get.sh').replace('@@BASE@@',base),'utf8',newline='\n')
+ names=[Path('install.sh'),Path('get')]+[dest/n for n in ('full.tgz','mini.tgz','compact.tgz','Install-EasyRouter.ps1')]
  Path('SHA256SUMS').write_text(''.join(f'{digest(p.read_bytes())}  {p.as_posix()}\n' for p in names),newline='\n')
  cmd='(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap \x27rm -f "$f"\x27 EXIT; wget -O "$f" '+base+'/install.sh; echo "'+digest(script)+'  $f" | sha256sum -c -; sh "$f" ACTION)'
- text=source('README.in.md')
- for action in ['plan','check','install','verify']:text=text.replace('@@'+action+'@@',cmd.replace('ACTION',action))
+ short='wget -O- '+base+'/get | sh'
+ text=source('README.in.md').replace('@@pinned@@',cmd.replace('ACTION','install'))
+ for action in ['plan','check','install','verify']:text=text.replace('@@'+action+'@@',short if action=='install' else short+' -s -- '+action)
  Path('README.md').write_text(text,'utf8',newline='\n')
 if __name__=='__main__':build()
