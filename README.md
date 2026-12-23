@@ -16,7 +16,7 @@ wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | 
 <summary>Вариант с заранее указанной контрольной суммой install.sh для текущей сборки</summary>
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "76f1917d34b803d2c4bbf3e24152fe29f5f993962e8330655dabeae7eb1d2fd3  $f" | sha256sum -c -; sh "$f" install)
+(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "957739854a6cc63f846c0f9edb97495a5d341d66f2d63ef2c608a462c74095a3  $f" | sha256sum -c -; sh "$f" install)
 ~~~
 
 </details>

@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as td:
  manager=Path('src/manager.py').read_text('utf8')
  def need(ok,msg):
   if not ok:raise ValueError(msg)
- scope=dict(re=re,need=need,out=lambda *a:'',os=os,read=lambda path:page)
+ scope=dict(json=json,re=re,need=need,out=lambda *a:'',os=os,read=lambda path:page)
  exec(manager[manager.index('def easy_start'):manager.index('def verify_web_cudy')],scope)
  legacy=b'<meta http-equiv="refresh" content="0; url=/easy/">\n<a href="/cgi-bin/luci/admin/status/overview">OpenWrt</a>'
  def start_ok(edition):
@@ -50,6 +50,14 @@ with tempfile.TemporaryDirectory() as td:
   else:
    assert ok and scope['easy_start'](items['www/index.html'][0])
    if page==legacy:assert items['www/index.html'][0]==legacy
+ page=legacy
+ files={'/www/index.html':page,'/usr/share/luci/menu.d/easyui.json':b'{"admin/easyui":{"action":{"type":"view","path":"easyui/redirect"}}}', '/www/luci-static/resources/view/easyui/redirect.js':b"window.location.href = '/easy/';"}
+ scope['read']=files.__getitem__
+ items={}
+ scope['web_cudy'](items)
+ assert list(items)==['www/index.html'] and scope['legacy_luci']()
+ files.pop('/www/luci-static/resources/view/easyui/redirect.js')
+ assert not scope['legacy_luci']()
  select=Path('installer/select.sh').read_text('utf8')
  for path in ['/etc/','/usr/','/www/']:select=select.replace(path,'./mock'+path)
  pre='set -eu\ndie(){ exit 19; }\napk(){ return "$missing"; }\naction=install\nmissing=1\n'+select+'\n'

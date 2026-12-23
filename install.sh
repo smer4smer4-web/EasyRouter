@@ -104,7 +104,7 @@ clean(){ case "$work" in /tmp/easy25.??????) rm -rf "$work";; esac; }
 trap clean EXIT
 trap 'exit 1' INT TERM
 case "$edition" in
- full) expected=cd6f5f1d17a7a8807b4706e641274e1f2598d54f0e393226f619a0ffcbf4891c;;
+ full) expected=1155929cdf1af56965ba2772dd2e5895e6923646e8b4cae5aab423dafa2fa72c;;
  mini) expected=41691d49b0e29cf20a2997606376d87f5320be2c717a4d6f71bed80ff4ea0915;;
  compact) expected=d895095ac0007696cfd5121dc185d3d68a83def7d74857dee04071b17b349c20;;
  *) die "Неизвестный пакет";;
