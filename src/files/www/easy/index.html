@@ -2978,10 +2978,23 @@ function tunnel(){
  (conf.restore?actions(btn("adjust","Вернуть исходный MTU","restore")):"")+
  (m?card("Проверка MTU",m.rows.map(([n,h])=>mark(n+" байт",h>0,h+"/2")).join("")+row("Текущий MTU",m.top)+row("Наибольший с двумя ответами",m.rows.filter(a=>a[1]===2).at(-1)?.[0]||"—")+hint("IPv4, без фрагментации. Потери ICMP возможны и при исправном MTU. Значение для теста действует до переподключения.")+(!conf.restore&&m.rows.at(-1)?.[1]===0&&m.rows.some(([n,h])=>n>=1280&&h===2)?actions(btn("adjust","Попробовать MTU "+m.rows.filter(([n,h])=>h===2&&n>=1280).at(-1)[0],"trial")):"")):"");
 }
+let reserve15=null,saving15=false;
+function reservePanel(){
+ const r=reserve15;
+ if(!r)return "";
+ const modes={off:"Без резерва",quad9:"Авто · Quad9",google:"Авто · Google DNS"};
+ const state=r.active?"Подключён резерв":r.mode==="off"?"Без резерва":r.stale?"Нет свежих данных":r.healthy==null?"Ожидание проверки":r.healthy?"Основные DNS работают":"Основные DNS не отвечают";
+ return card("Резервирование DNS",row("Сейчас",state,r.error||r.stale?"warn15":"")+
+ (r.error?hint(r.error):"")+(r.mode!=="off"?row("Режим",modes[r.mode])+row("Проверка",when(r.t)):"")+
+ '<label>Режим DNS'+select("reserve15",modes,r.mode)+'</label>'+
+ hint("После трёх неудачных проверок обоих основных DNS роутер добавит резерв через WAN. После двух успешных проверок основных DNS резерв отключится.")+
+ hint("При сбое запросы могут идти вне VPN в открытом виде. Переключение кратковременно перезапускает DNS и DHCP.")+
+ actions(btn("saveReserve","Применить","",true),btn("refreshReserve","Обновить статус")));
+}
 function dnsPanel(){
  const d=last.dns||val.dns;
- return card("Разрешение домена",input("dns15",dnsName,"example.com")+actions(btn("dns","Проверить домен"),btn("dns","Сравнить DNS","compare"),btn("clear","Очистить кэш"))+hint("Сравнение отправляет запросы для example.com и example.org напрямую и через активный awg0. Проверяемый домен используется только для штатных DNS."))+
- (d?card("Результаты DNS",row("dnsmasq",d.daemon?"Запущен":"Остановлен")+(d.dependent?hint("Оба штатных DNS зависят от awg0. При сбое туннеля могут пострадать и прямые сайты."):"")+d.results.map((a,i)=>'<details><summary>'+E((i===1?"Повтор · ":"")+a.server+" · "+a.dev+" · "+a.type+" · "+a.code+" · "+ms(a.ms))+'</summary>'+hint((a.name||dnsName)+" · "+(a.addr.join(", ")||"Нет адреса"))+'</details>').join("")+hint("NODATA означает отсутствие записи запрошенного типа. Разные адреса у CDN могут быть нормой.")):"");
+ return reservePanel()+card("Разрешение домена",input("dns15",dnsName,"example.com")+actions(btn("dns","Проверить домен"),btn("dns","Сравнить DNS","compare"),btn("clear","Очистить кэш"))+hint("Сравнение отправляет запросы для example.com и example.org напрямую и через активный awg0. Проверяемый домен используется только для штатных DNS."))+
+ (d?card("Результаты DNS",row("dnsmasq",d.daemon?"Запущен":"Остановлен")+(d.dependent?hint("Оба основных DNS идут через awg0. Резерв при сбое можно настроить выше."):"")+d.results.map((a,i)=>'<details><summary>'+E((i===1?"Повтор · ":"")+a.server+" · "+a.dev+" · "+a.type+" · "+a.code+" · "+ms(a.ms))+'</summary>'+hint((a.name||dnsName)+" · "+(a.addr.join(", ")||"Нет адреса"))+'</details>').join("")+hint("NODATA означает отсутствие записи запрошенного типа. Разные адреса у CDN могут быть нормой.")):"");
 }
 
 function sitePanel(){
@@ -3047,6 +3060,7 @@ async function open(p="overview",keep=false){
  const n=++counter;remember();page=p;inner16("diagnostics",p,p==="dev"?mac||"":"");dlg.scrollTop=0;notice("Загрузка…");root.innerHTML="";
  try{
   await home();
+  if(p==="dns")reserve15=(await rpc15("dns_status")).reserve;
   if(p==="site"||p==="dev")devices=(await api("dev","list")).devices;
   if(p==="vpn"||p==="site")awg=await api("auto_info");
   if(p==="log"||p==="wan"){if(p==="wan"){kind="wan";days=1}hist=await rpc15("history",{kind,days})}
@@ -3107,6 +3121,18 @@ async function click(a,k){
  if(a==="vpn"){
   selected=get("which15");
   return start(awg.rows?.[selected]?{task:"reserve",key:selected}:{task:"vpn",which:selected});
+ }
+ if(a==="refreshReserve")return open("dns",true);
+ if(a==="saveReserve"){
+  if(saving15)return;
+  const mode=get("reserve15");
+  if(mode!=="off"&&mode!==reserve15.mode&&!confirm("При сбое DNS разрешить прямые DNS-запросы через WAN вне VPN?"))return;
+  saving15=true;notice("Сохранение…");
+  try{
+   const r=await rpc15("dns_mode",{mode});
+   if(page==="dns"){reserve15=r.reserve;draw();notice("Режим DNS сохранён")}
+  }finally{saving15=false}
+  return;
  }
  if(a==="dns"){dnsName=norm(dnsName);return start({task:"dns",host:dnsName,compare:k==="compare"})}
  if(a==="adjust"){

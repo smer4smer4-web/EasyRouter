@@ -925,6 +925,7 @@ monitor164)
 rebuild16) apply_ips && apply_domains && done_ok || fail "Правила не применены" ;;
 diag15)
     case "$1" in
+      dns_status|dns_mode) exec /usr/bin/python3 -B /usr/libexec/diag15/reserve.py "$@" ;;
       snapshot|history|start|status|cancel|save|device|mtu_confirm) exec /usr/bin/python3 -B /usr/libexec/diag15/diag15.py "$@" ;;
       clear_dns) [ "$2" = confirm ] && killall -HUP dnsmasq && done_ok; fail "Кэш не очищен" ;;
       *) fail "Нет такого теста" ;;

@@ -24,6 +24,7 @@ files/usr/libexec/awg11/stats14.uc
 files/usr/libexec/awg11/watch
 files/usr/libexec/diag15/diag15.py
 files/usr/libexec/diag15/prep.uc
+files/usr/libexec/diag15/reserve.py
 files/usr/libexec/easydev
 files/usr/libexec/easyui
 files/usr/libexec/er16/center.py
