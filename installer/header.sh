@@ -23,7 +23,7 @@ echo "CPU $(uname -m), ядро $(uname -r)"
 free_k(){ df -k "$1" |awk 'END {print $4}'; }
 ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
 space=$(free_k /)
-echo "ОЗУ $((ram/1024)) МиБ, свободно $((space/1024)) МиБ"
+echo "ОЗУ $((ram/1024)) МиБ. Свободно на разделе данных (/): $((space/1024)) МиБ"
 # INCLUDE SELECT
 choose
 echo "EasyRouter: $edition ($reason)"

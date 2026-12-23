@@ -29,10 +29,16 @@ resources(){
  if [ "$ram" -lt 235520 ] || [ "$space" -lt 98304 ];then tier=Lite;else tier=Standard;fi
  echo "Профиль $tier. Раздел данных: $space КиБ свободно."
 }
+known_start(){
+ grep -Eq 'URL=/?cgi-bin/luci/|URL=/easy/' "$1" && return 0
+ # Legacy Full landing page also links directly to the LuCI overview.
+ [ "$edition" = full ] && [ -f /etc/easyui/origin16 ] &&
+  grep -Eq '<meta http-equiv="refresh" content="0;[[:space:]]*[Uu][Rr][Ll]=/easy/"[[:space:]]*/?>' "$1"
+}
 webcheck(){
  [ "$(uci -q get uhttpd.main.home || echo /www)" = /www ] || die "Нестандартный корень uHTTPd"
  [ -x /www/cgi-bin/luci ] && [ -d /usr/share/luci/menu.d ] || die "Нужна LuCI с поддержкой menu.d"
- [ -f /www/index.html ] && [ ! -L /www/index.html ] && grep -Eq 'URL=/?cgi-bin/luci/|URL=/easy/' /www/index.html || die "Нестандартная стартовая страница сохранена. Проверьте /www/index.html"
+ [ -f /www/index.html ] && [ ! -L /www/index.html ] && known_start /www/index.html || die "Нестандартная стартовая страница сохранена. Проверьте /www/index.html"
  [ ! -L /www/easy ] && [ ! -L /www/easy/index.html ] || die "Ссылка вместо каталога панели"
  for path in /usr/share/luci/menu.d/easyrouter-universal.json /www/luci-static/resources/view/easyrouter-universal.js;do
   [ ! -L "$path" ] && { [ ! -e "$path" ] || grep -q EasyRouter "$path"; } || die "Занято $path"
@@ -52,7 +58,7 @@ echo "CPU $(uname -m), ядро $(uname -r)"
 free_k(){ df -k "$1" |awk 'END {print $4}'; }
 ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
 space=$(free_k /)
-echo "ОЗУ $((ram/1024)) МиБ, свободно $((space/1024)) МиБ"
+echo "ОЗУ $((ram/1024)) МиБ. Свободно на разделе данных (/): $((space/1024)) МиБ"
 # All sizes in KiB. Preserve existing editions, including on nearly full devices.
 choose(){
  edition=full
@@ -98,7 +104,7 @@ clean(){ case "$work" in /tmp/easy25.??????) rm -rf "$work";; esac; }
 trap clean EXIT
 trap 'exit 1' INT TERM
 case "$edition" in
- full) expected=1fc0bbd246fd095c6e7ef233da37ca70568a4b37705134fc2cb95a69e4d8d76e;;
+ full) expected=cd6f5f1d17a7a8807b4706e641274e1f2598d54f0e393226f619a0ffcbf4891c;;
  mini) expected=41691d49b0e29cf20a2997606376d87f5320be2c717a4d6f71bed80ff4ea0915;;
  compact) expected=d895095ac0007696cfd5121dc185d3d68a83def7d74857dee04071b17b349c20;;
  *) die "Неизвестный пакет";;

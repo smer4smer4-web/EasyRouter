@@ -12,10 +12,16 @@ resources(){
  if [ "$ram" -lt 235520 ] || [ "$space" -lt 98304 ];then tier=Lite;else tier=Standard;fi
  echo "Профиль $tier. Раздел данных: $space КиБ свободно."
 }
+known_start(){
+ grep -Eq 'URL=/?cgi-bin/luci/|URL=/easy/' "$1" && return 0
+ # Legacy Full landing page also links directly to the LuCI overview.
+ [ "$edition" = full ] && [ -f /etc/easyui/origin16 ] &&
+  grep -Eq '<meta http-equiv="refresh" content="0;[[:space:]]*[Uu][Rr][Ll]=/easy/"[[:space:]]*/?>' "$1"
+}
 webcheck(){
  [ "$(uci -q get uhttpd.main.home || echo /www)" = /www ] || die "Нестандартный корень uHTTPd"
  [ -x /www/cgi-bin/luci ] && [ -d /usr/share/luci/menu.d ] || die "Нужна LuCI с поддержкой menu.d"
- [ -f /www/index.html ] && [ ! -L /www/index.html ] && grep -Eq 'URL=/?cgi-bin/luci/|URL=/easy/' /www/index.html || die "Нестандартная стартовая страница сохранена. Проверьте /www/index.html"
+ [ -f /www/index.html ] && [ ! -L /www/index.html ] && known_start /www/index.html || die "Нестандартная стартовая страница сохранена. Проверьте /www/index.html"
  [ ! -L /www/easy ] && [ ! -L /www/easy/index.html ] || die "Ссылка вместо каталога панели"
  for path in /usr/share/luci/menu.d/easyrouter-universal.json /www/luci-static/resources/view/easyrouter-universal.js;do
   [ ! -L "$path" ] && { [ ! -e "$path" ] || grep -q EasyRouter "$path"; } || die "Занято $path"

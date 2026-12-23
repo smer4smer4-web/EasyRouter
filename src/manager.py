@@ -33,12 +33,16 @@ def check(h):
    if os.path.exists(n):errors.append('Занято '+n)
  return errors
 # Embedded into manager.py by build_cudy.py. All changed files go through take()/revert().
+def easy_start(page):
+ return b'URL=/easy/' in page or bool(re.search(br'<meta http-equiv="refresh" content="0;\s*[Uu][Rr][Ll]=/easy/"\s*/?>',page))
 def web_cudy(items):
  index='www/index.html'
  old=read('/'+index)
- old=old.replace(b'URL=/cgi-bin/luci/',b'URL=cgi-bin/luci/').replace(b'href="/cgi-bin/luci/"',b'href="cgi-bin/luci/"')
- need(b'URL=cgi-bin/luci/' in old or b'URL=/easy/' in old,'Нестандартная стартовая страница')
- items[index]=(old.replace(b'cgi-bin/luci/',b'/easy/').replace(b'LuCI - Lua Configuration Interface',b'EasyRouter'),0o644)
+ if not easy_start(old):
+  old=old.replace(b'URL=/cgi-bin/luci/',b'URL=cgi-bin/luci/').replace(b'href="/cgi-bin/luci/"',b'href="cgi-bin/luci/"')
+  need(b'URL=cgi-bin/luci/' in old,'Нестандартная стартовая страница')
+  old=old.replace(b'cgi-bin/luci/',b'/easy/').replace(b'LuCI - Lua Configuration Interface',b'EasyRouter')
+ items[index]=(old,0o644)
  # Reuse an existing Cudy link. Other themes get a native menu.d entry.
  theme=out('uci','-q','get','luci.main.mediaurlbase').strip().split('/')[-1]
  if theme in ['bootstrap','bootstrap-dark','bootstrap-light']:
@@ -48,7 +52,7 @@ def web_cudy(items):
   items[n]=(read('extras/'+os.path.basename(n)),0o644)
 
 def verify_web_cudy():
- need(b'URL=/easy/' in read('/www/index.html'),'Стартовая страница')
+ need(easy_start(read('/www/index.html')),'Стартовая страница')
  f='/usr/share/luci/menu.d/easyrouter-universal.json'
  if os.path.exists(f):
   need('admin/easyrouter' in json.loads(read(f)) and os.path.isfile('/www/luci-static/resources/view/easyrouter-universal.js'),'Меню LuCI')

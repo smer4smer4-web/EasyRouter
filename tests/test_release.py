@@ -28,6 +28,28 @@ for edition in ('full','mini','compact'):
   assert ('EasyRouter/extras/compact.html' in files)==(edition=='compact')
 with tempfile.TemporaryDirectory() as td:
  d=Path(td)
+ detect=Path('installer/detect.sh').read_text('utf8').replace('/etc/easyui/origin16','./origin16')
+ manager=Path('src/manager.py').read_text('utf8')
+ def need(ok,msg):
+  if not ok:raise ValueError(msg)
+ scope=dict(re=re,need=need,out=lambda *a:'',os=os,read=lambda path:page)
+ exec(manager[manager.index('def easy_start'):manager.index('def verify_web_cudy')],scope)
+ legacy=b'<meta http-equiv="refresh" content="0; url=/easy/">\n<a href="/cgi-bin/luci/admin/status/overview">OpenWrt</a>'
+ def start_ok(edition):
+  return subprocess.run([sh],cwd=d,env=env,input=(detect+'\nedition='+edition+'\nknown_start index.html\n').encode()).returncode==0
+ (d/'index.html').write_bytes(legacy)
+ assert not start_ok('full')
+ (d/'origin16').touch()
+ assert not start_ok('mini')
+ for page,ok in [(legacy,True),(legacy.replace(b'url=',b'URL='),True),(legacy.replace(b'/easy/',b'/easy/other'),False),(b'<p>url=/easy/</p>',False),(b'URL=/cgi-bin/luci/',True)]:
+  (d/'index.html').write_bytes(page)
+  assert start_ok('full')==ok
+  items={}
+  try:scope['web_cudy'](items)
+  except ValueError:assert not ok
+  else:
+   assert ok and scope['easy_start'](items['www/index.html'][0])
+   if page==legacy:assert items['www/index.html'][0]==legacy
  select=Path('installer/select.sh').read_text('utf8')
  for path in ['/etc/','/usr/','/www/']:select=select.replace(path,'./mock'+path)
  pre='set -eu\ndie(){ exit 19; }\napk(){ return "$missing"; }\naction=install\nmissing=1\n'+select+'\n'
