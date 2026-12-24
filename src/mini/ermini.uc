@@ -169,9 +169,9 @@ function dnsrun(arg){
  return system(dnsworker+' '+arg+' </dev/null >/dev/null 2>&1 &')==0;
 }
 function dnsset(m){
- expect(index(['off','quad9','google'],m)>=0,'Неверный режим DNS');
+ expect(index(['off','quad9','google','split'],m)>=0,'Неверный режим DNS');
  expect(!access('/tmp/ermini-dns-lock'),'Дождитесь окончания проверки DNS');
- if(m!='off')expect(system(dnsworker+' test >/dev/null 2>&1')==0,'Нужен один стандартный dnsmasq с основными DNS IPv4');
+ if(m!='off')expect(system(dnsworker+(m=='split'?' split-test':' test')+' >/dev/null 2>&1')==0,'Нужен один стандартный dnsmasq с основными DNS IPv4');
  if(m=='off'){
   if(access(dnspref))expect(unlink(dnspref),'Не удалось отключить резерв');
  }else expect(writefile(dnspref+'.new',m)==length(m)&&rename(dnspref+'.new',dnspref),'Не удалось сохранить режим');

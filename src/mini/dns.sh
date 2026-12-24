@@ -26,6 +26,7 @@ config(){
  if [ -e "$file" ] || [ -L "$file" ];then
   [ -f "$file" ] && [ ! -L "$file" ] && grep -qx '# EasyRouter Mini DNS' "$file" || return 1
  fi
+ [ "$m" != split ] || return 0
  grep -q '^servers-file=' "$cfg" && return 1
  servers=$(sed -n 's/^server=\([^/].*\)$/\1/p' "$cfg")
  if ! grep -qx no-resolv "$cfg";then
@@ -58,9 +59,35 @@ reserve(){
  { echo '# EasyRouter Mini DNS'; for ip in $valid;do echo "server=$ip@$dev";done; } >"$tmp" && mv "$tmp" "$file" || return 1
  dnsmasq --test -C "$cfg" && restart && sleep 1 && probe 127.0.0.1
 }
+split_dns(){
+ config || { note unsupported;return; }
+ dev=$(ubus call network.interface.wan status | jsonfilter -e '@.l3_device')
+ echo "$dev" | grep -Eq '^[a-zA-Z0-9_.-]{1,15}$' || { note error;return; }
+ [ "$dev" != erawg ] && [ "$dev" != lo ] || { note error;return; }
+ if [ "$(uci -q get network.erawg.disabled)" != 0 ];then clear_dns;note waiting;return;fi
+ endpoint=$(uci -q get network.er_peer.endpoint_host)
+ zones=ru/su/xn--p1ai/xn--p1acf
+ if echo "$endpoint" | grep -Eq '^([a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]*$';then zones="$zones/$endpoint";fi
+ suffix='*a/*b/*c/*d/*e/*f/*g/*h/*i/*j/*k/*l/*m/*n/*o/*p/*q/*r/*s/*t/*u/*v/*w/*x/*y/*z/*0/*1/*2/*3/*4/*5/*6/*7/*8/*9'
+ tmp=$(mktemp "$d/.ermini.XXXXXX") || { note error;return; }
+ {
+  echo '# EasyRouter Mini DNS'
+  echo 'fast-dns-retry=650,2500'
+  for ip in 77.88.8.8 9.9.9.9;do echo "server=/$zones/$ip@$dev";done
+  if [ -e /sys/class/net/erawg ];then
+   for ip in 1.1.1.1 8.8.8.8;do echo "server=/$suffix/$ip@erawg";done
+  else echo "local=/$suffix/";fi
+ } >"$tmp"
+ if cmp "$tmp" "$file" >/dev/null 2>&1;then rm -f "$tmp"
+ elif ! mv "$tmp" "$file" || ! dnsmasq --test -C "$cfg" || ! restart;then
+  clear_dns;note error;return
+ fi
+ if [ -e /sys/class/net/erawg ];then note split;else note down;fi
+}
 check(){
  m=$(mode)
  case "$m" in
+  split) split_dns;return;;
   quad9) pool='9.9.9.9 149.112.112.112';;
   google) pool='8.8.8.8 8.8.4.4';;
   *) clear_dns && note off;return;;
@@ -84,6 +111,7 @@ check(){
  done
  if reserve;then note backup;else clear_dns;note error;fi
 }
+if [ "$1" = split-test ];then m=split;config;exit $?;fi
 if [ "$1" = test ];then config;exit $?;fi
 mkdir "$lock" 2>/dev/null || exit 1
 trap 'rmdir "$lock"' EXIT

@@ -9,7 +9,7 @@ vm.runInContext(part("const btn=(a,t,k=","const item=id=>")+part("let reserve15=
  part("async function click(a,k){",' if(a==="dns"){dnsName=')+'}\nreserve15={mode:"off"};',ctx);
 (async()=>{
  const panel=ctx.reservePanel();
- for(const k of ["quad9","google","off","saveReserve","refreshReserve"])assert(panel.includes(k));
+ for(const k of ["split","quad9","google","off","saveReserve","refreshReserve"])assert(panel.includes(k));
  await ctx.click("saveReserve");assert.equal(calls.length,0);
  ctx.confirm=()=>true;
  await Promise.all([ctx.click("saveReserve"),ctx.click("saveReserve")]);

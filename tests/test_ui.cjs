@@ -31,7 +31,7 @@ vm.createContext(c);
 vm.runInContext(html.split('<script>')[1].split('</script>')[0],c);
 (async()=>{
  await els.login.onsubmit({preventDefault(){},target:els.login});assert.equal(els.panel.hidden,false);
- for(const m of ['quad9','google','off']){
+ for(const m of ['split','quad9','google','off']){
   els.dns.value=m;els.dns.onchange();await els.dnsapply.onclick();assert.equal(state.dns,m);assert.equal(state.has,false);
  }
  els.power.onclick();assert.equal(c.location.hash,'vpn');

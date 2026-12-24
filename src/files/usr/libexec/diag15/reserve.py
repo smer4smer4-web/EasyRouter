@@ -12,13 +12,13 @@ TAG='# EasyRouter DNS reserve'
 def mode():
  pref=obj(PREF)
  m=pref.get('mode') if isinstance(pref,dict) else None
- return m if m in POOLS else 'off'
+ return m if m in (*POOLS,'split') else 'off'
 
-def config():
+def config(split=False):
  files=glob.glob('/var/etc/dnsmasq.conf.*')
  need(len(files)==1,'Нужен один экземпляр dnsmasq')
  lines=read(files[0]).splitlines()
- need('no-resolv' in lines and sorted(x[7:] for x in lines if x.startswith('server=') and '/' not in x)==sorted(PRIMARY)
+ if not split:need('no-resolv' in lines and sorted(x[7:] for x in lines if x.startswith('server=') and '/' not in x)==sorted(PRIMARY)
       and not any(x.startswith('servers-file=') for x in lines),'Нужны штатные основные DNS 1.1.1.1 и 1.0.0.1')
  dirs=[x[9:] for x in lines if x.startswith('conf-dir=')]
  need(len(dirs)==1 and re.fullmatch(r'/tmp/dnsmasq\.cfg[a-fA-F0-9]+\.d',dirs[0]) and os.path.isdir(dirs[0]) and not os.path.islink(dirs[0]),'Неизвестный каталог dnsmasq')
@@ -73,7 +73,69 @@ def decision(active,healthy,count):
  if count >= (2 if active else 3):return not active,0
  return active,count
 
+# Match public DNS suffixes more specifically than any existing default
+# upstream. /#/ would also send queries to the old unbound servers.
+SUFFIX='/'.join('*'+x for x in 'abcdefghijklmnopqrstuvwxyz0123456789')
+def domain(s):
+ return bool(re.fullmatch(r'(?:[a-z0-9_][a-z0-9_-]{0,62}\.)+[a-z][a-z0-9-]{0,62}',s) and len(s)<=253)
+
+def rules(w,v,wanips,vpnips,direct,tunnel,endpoint):
+ need(re.fullmatch(r'[\w.-]{1,15}',w) and v in ('awg0','sbtun',''),'Проверьте WAN и VPN')
+ groups={'ru':False,'su':False,'xn--p1ai':False,'xn--p1acf':False}
+ for names,via in ((direct,False),(tunnel,True),([endpoint],False)):
+  for item in names:
+   name=item.strip().lower().rstrip('.')
+   if domain(name):groups[name]=via
+ lines=[TAG,'# split','fast-dns-retry=650,2500']
+ def add(name,vpn):
+  if vpn and not v:lines.append('local=/'+name+'/');return
+  for ip in (vpnips if vpn else wanips):
+   lines.append('server=/'+name+'/'+ip+'@'+(v if vpn else w))
+ add(SUFFIX,True)
+ for name in sorted(groups):add(name,groups[name])
+ return '\n'.join(lines)
+
+def split_tick(state):
+ cfg,path=config(True)
+ w=wan()[0]
+ need(w,'Нет маршрута WAN')
+ proto=read('/etc/split/proto')
+ if proto not in ('awg','proxy'):
+  remove()
+  return dict(mode='split',t=now(),error='Разделение приостановлено до включения AWG или proxy')
+ v='sbtun' if proto=='proxy' else 'awg0'
+ if not os.path.exists('/sys/class/net/'+v):v=''
+ result=dict(mode='split',t=now(),tunnel=v,active=False)
+ def pool(key,dev,main,backup):
+  live=bool(dev) and any(probe(ip,dev) for ip in main)
+  switched=bool(state.get(key+'Backup'))
+  use,count=decision(switched,live,state.get(key+'Count',0))
+  if use and (not dev or (not switched and not any(probe(ip,dev) for ip in backup))):use=False
+  result[key+'Count']=count
+  result[key+'Backup']=use
+  result[key+'OK']=live
+  return backup if use else main
+ a=pool('wan',w,('77.88.8.8','77.88.8.1'),POOLS['quad9'])
+ b=pool('vpn',v,PRIMARY,POOLS['google'])
+ result['healthy']=result['wanOK'] and result['vpnOK']
+ result['active']=result['wanBackup'] or result['vpnBackup']
+ data=rules(w,v,a,b,read('/etc/split/direct-domains.txt').splitlines(),read('/etc/split/vpn-domains.txt').splitlines(),out('uci','-q','get','network.@amneziawg_awg0[0].endpoint_host'))
+ need(not os.path.lexists(path) or path in current(),'Файл DNS занят')
+ old=read(path)
+ if old!=data:
+  try:
+   put(R+'reserve-active',True)
+   write(path,data)
+   need(run('dnsmasq','--test','-C',cfg)[0]==0,'Ошибка конфигурации DNS')
+   reload_dns()
+  except Exception:
+   write(path,old)
+   reload_dns()
+   raise
+ return result
+
 def tick(m,state):
+ if m=='split':return split_tick(state)
  cfg,path=config()
  active=path in current()
  # A single responding primary is sufficient. Probe upstream directly, bypassing the LAN cache.
@@ -98,14 +160,17 @@ def status():
  s=obj(STATE)
  m=mode()
  if s.get('mode')!=m:s={}
- return dict(s,mode=m,active=bool(current()),stale=m!='off' and abs(now()-s.get('t',0))>65)
+ return dict(s,mode=m,active=bool(s.get('active')) if m=='split' else bool(current()),stale=m!='off' and abs(now()-s.get('t',0))>65)
 
 def control(op,m=None):
  with open(R+'reserve.lock','a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
   if op=='set':
-   need(m in ('off','quad9','google'),'Неизвестный режим')
-   if m!='off':config()
+   need(m in ('off','quad9','google','split'),'Неизвестный режим')
+   if m=='split':
+    config(True)
+    need(read('/etc/split/proto') in ('awg','proxy'),'Сначала включите AmneziaWG или туннель proxy')
+   elif m!='off':config()
    if m!=mode() or m=='off':
     remove()
     if m=='off':
@@ -120,7 +185,7 @@ def control(op,m=None):
    if m=='off':remove();return
    try:s=tick(m,obj(STATE))
    except Exception as e:
-    if current():remove()
+    if m!='split' and current():remove()
     s=dict(t=now(),mode=m,error=str(e) if isinstance(e,ValueError) else 'Ошибка проверки DNS')
    put(STATE,s)
   return status()

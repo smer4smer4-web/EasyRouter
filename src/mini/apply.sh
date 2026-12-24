@@ -26,6 +26,9 @@ finish(){
  else echo recovery >"$result";exit 1;fi
  cd /
  rm -rf /tmp/ermini-work
+ if [ "$rc" = 0 ] && [ "$(cat /etc/ermini-dns 2>/dev/null || true)" = split ];then
+  /usr/libexec/ermini-dns check </dev/null >/dev/null 2>&1 &
+ fi
  exit "$rc"
 }
 trap finish EXIT
