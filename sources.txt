@@ -42,6 +42,7 @@ install.sh
 manager.py
 mini/acl.json
 mini/apply.sh
+mini/dns.sh
 mini/ermini.uc
 mini/mini.html
 mini/ru.nft

@@ -10,6 +10,14 @@
 wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | sh
 ~~~
 
+### Резервирование DNS в Mini
+
+Откройте «Маршруты → Резервирование DNS». Выберите «Авто · Quad9», «Авто · Google DNS» или «Без резерва» (по умолчанию) и нажмите «Применить DNS». Профиль AWG не требуется.
+
+Mini проверяет основные DNS раз в минуту через существующее задание cron. После первого сбоя делает ещё две проверки с паузой 10 секунд. Если никто не отвечает на запрос example.com, Mini проверяет резерв через WAN и временно добавляет доступные адреса в dnsmasq. Два успешных ответа основного DNS с интервалом 10 секунд отключают резерв. При переключении кратковременно перезапускается DNS и DHCP. Запросы к резерву идут вне VPN открытым текстом. Настройки UCI не перезаписываются.
+
+Поддерживается один стандартный dnsmasq с 1–4 IPv4-серверами из resolv.conf.auto или настроек dnsmasq. Нужны штатные nslookup, jsonfilter и интерфейс wan. Другие схемы, включая локальные DNS-прокси и смешанные IPv4/IPv6-серверы, не поддерживаются. Для Mini не требуется Python или dnsmasq-full.
+
 ### Резервирование DNS в Full
 
 В «Диагностика → DNS» выберите «Без резерва» (по умолчанию), «Авто · Quad9» или «Авто · Google DNS» и нажмите «Применить». Статус обновляется кнопкой «Обновить статус».
@@ -24,7 +32,7 @@ wget -O- https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/get | 
 <summary>Вариант с заранее указанной контрольной суммой install.sh для текущей сборки</summary>
 
 ~~~sh
-(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "dda755c63458e1aa8da716f25ba5c215c5714d7d2b8e0784e6cb7039d5e2ec2c  $f" | sha256sum -c -; sh "$f" install)
+(set -e; f=$(mktemp /tmp/easy.XXXXXX); trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/smer4smer4-web/EasyRouter/main/install.sh; echo "d6536def306ec09c3102dc4b3c0ae09fb1b2e5bb4aa24b7bb63e55fb5a218145  $f" | sha256sum -c -; sh "$f" install)
 ~~~
 
 </details>

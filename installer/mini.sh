@@ -1,5 +1,5 @@
 # EasyRouter Mini. The installer uses only stock ucode and AWG dependencies.
-mini_files='www/index.html www/easy/index.html usr/share/luci/menu.d/easyrouter-universal.json www/luci-static/resources/view/easyrouter-universal.js usr/share/rpcd/ucode/ermini usr/share/rpcd/acl.d/ermini.json usr/libexec/ermini-apply usr/share/ermini/ru.nft'
+mini_files='www/index.html www/easy/index.html usr/share/luci/menu.d/easyrouter-universal.json www/luci-static/resources/view/easyrouter-universal.js usr/share/rpcd/ucode/ermini usr/share/rpcd/acl.d/ermini.json usr/libexec/ermini-apply usr/libexec/ermini-dns usr/share/ermini/ru.nft'
 cronfile=/etc/crontabs/root
 job='* * * * * ubus call ermini tick >/dev/null 2>&1 # EasyRouterMini'
 mini_cron(){
@@ -17,7 +17,7 @@ mini_cron(){
 mini_verify(){
  check_awg || die "AmneziaWG недоступен"
  grep -q 'EasyRouter Mini' /www/easy/index.html && grep -q 'URL=/easy/' /www/index.html || die "Проверьте главную страницу"
- [ -x /usr/libexec/ermini-apply ] && [ -s /usr/share/ermini/ru.nft ] || die "Нет компонентов Mini"
+ [ -x /usr/libexec/ermini-dns ] && [ -x /usr/libexec/ermini-apply ] && [ -s /usr/share/ermini/ru.nft ] || die "Нет компонентов Mini"
  ubus call ermini status | jsonfilter -e '@.ok' | grep -q true || die "Не отвечает ermini"
  ubus call network get_proto_handlers | grep -q '"amneziawg"' || die "Протокол AWG не зарегистрирован"
  fw4 check >/dev/null || die "Проверьте firewall4"
@@ -25,11 +25,16 @@ mini_verify(){
 }
 mini_restore(){
  for f in $mini_files;do
+  [ "$f" = usr/libexec/ermini-dns ] && continue
   [ -f "$save/$f" ] || [ -f "$save/$f.absent" ] || return 1
  done
+ if [ -x /usr/libexec/ermini-dns ] && grep -q '^# EasyRouter Mini DNS' /usr/libexec/ermini-dns;then
+  /usr/libexec/ermini-dns stop || return 1
+  if [ ! -f "$save/usr/libexec/ermini-dns" ];then rm -f /etc/ermini-dns /tmp/ermini-dns-state /usr/libexec/ermini-dns;fi
+ fi
  for f in $mini_files;do
   if [ -f "$save/$f" ];then cp -p "$save/$f" "/$f" || return 1
-  else rm -f "/$f" || return 1;fi
+  elif [ -f "$save/$f.absent" ];then rm -f "/$f" || return 1;fi
  done
  if [ -f "$save/no-easy" ];then rmdir /www/easy 2>/dev/null || :;fi
  if [ -f "$save/remove-cron" ];then mini_cron del || return 1;fi
@@ -60,6 +65,10 @@ mini_install(){
  [ -d /etc/nftables.d ] || die "Нет каталога nftables.d"
  uci -q show firewall | grep -q "\.name='lan'$" || die "Нужна стандартная зона lan"
  if [ "$(uci -q get firewall.@defaults[0].flow_offloading || true)" = 1 ];then die "Отключите ускорение потока в LuCI для разделения трафика";fi
+ [ ! -e /tmp/ermini-dns-lock ] || die "Дождитесь окончания проверки DNS"
+ if [ -e /usr/libexec/ermini-dns ];then
+  grep -q '^# EasyRouter Mini DNS' /usr/libexec/ermini-dns || die "Занято /usr/libexec/ermini-dns"
+ else [ ! -e /etc/ermini-dns ] || die "Занято /etc/ermini-dns";fi
  existing=0
  if [ -e /usr/share/rpcd/ucode/ermini ] && grep -q 'EasyRouter Mini' /www/easy/index.html;then existing=1;fi
  if [ "$existing" = 0 ];then
@@ -110,6 +119,7 @@ mini_install(){
  fi
  sed 's@URL=/\{0,1\}cgi-bin/luci/@URL=/easy/@g;s@href="/\{0,1\}cgi-bin/luci/"@href="/easy/"@g;s@LuCI - Lua Configuration Interface@EasyRouter@g' /www/index.html >"$work/index.html"
  sh -n mini/apply.sh
+ sh -n mini/dns.sh
  ucode mini/ermini.uc >/dev/null
  trap mini_finish EXIT
  trap 'exit 1' INT TERM HUP
@@ -120,6 +130,7 @@ mini_install(){
    www/easy/index.html) src=mini/mini.html;;
    */ucode/ermini) src=mini/ermini.uc;;
    */acl.d/ermini.json) src=mini/acl.json;;
+   */ermini-dns) src=mini/dns.sh;mode=755;;
    */ermini-apply) src=mini/apply.sh;mode=755;;
    */ru.nft) src=mini/ru.nft;;
    *) src="extras/${f##*/}";;

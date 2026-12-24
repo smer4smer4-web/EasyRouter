@@ -1,6 +1,6 @@
 'use strict';
 import { cursor } from 'uci';
-import { readfile, writefile, popen, mkdir, rmdir, unlink, access } from 'fs';
+import { readfile, writefile, popen, mkdir, rmdir, unlink, access, rename } from 'fs';
 const dir='/tmp/ermini-work';
 const names=['erawg','er_peer','er_route','er_rule'];
 function expect(ok,msg){ if(!ok) die(msg); }
@@ -164,12 +164,27 @@ function stage(path,op,mode,p,lan,id){
  }
  expect(u.commit('network') && u.commit('firewall'),'Ошибка сохранения проекта UCI');
 }
+const dnspref='/etc/ermini-dns',dnsstate='/tmp/ermini-dns-state',dnsworker='/usr/libexec/ermini-dns';
+function dnsrun(arg){
+ return system(dnsworker+' '+arg+' </dev/null >/dev/null 2>&1 &')==0;
+}
+function dnsset(m){
+ expect(index(['off','quad9','google'],m)>=0,'Неверный режим DNS');
+ expect(!access('/tmp/ermini-dns-lock'),'Дождитесь окончания проверки DNS');
+ if(m!='off')expect(system(dnsworker+' test >/dev/null 2>&1')==0,'Нужен один стандартный dnsmasq с основными DNS IPv4');
+ if(m=='off'){
+  if(access(dnspref))expect(unlink(dnspref),'Не удалось отключить резерв');
+ }else expect(writefile(dnspref+'.new',m)==length(m)&&rename(dnspref+'.new',dnspref),'Не удалось сохранить режим');
+ writefile(dnsstate,'checking');
+ expect(dnsrun('reset'),'Ошибка запуска DNS');
+ return {ok:true};
+}
 function status(){
  let u=cursor(),has=u.get('network','erawg','er_owner')=='mini';
  let ts=+cmd("awg show erawg latest-handshakes 2>/dev/null | awk 'NR==1 {print $2}'");
  let bytes=split(cmd("awg show erawg transfer 2>/dev/null | awk 'NR==1 {print $2, $3}'"),' ');
  let b=pool(u);
- return {ok:true,has,list:b.list,active:b.active,first:b.first,auto:b.auto,enabled:has && u.get('network','erawg','disabled')=='0',
+ return {ok:true,dns:readfile(dnspref)||'off',dnsstate:trim(readfile(dnsstate)||''),has,list:b.list,active:b.active,first:b.first,auto:b.auto,enabled:has && u.get('network','erawg','disabled')=='0',
   mode:u.get('network','erawg','er_mode')||'geo',host:u.get('network','er_peer','endpoint_host')||'',
   age:ts>0?time()-ts:-1,rx:+bytes[0]||0,tx:+bytes[1]||0,
   route:length(cmd('ip -4 route show table 198 2>/dev/null | grep "^default .*dev erawg"'))>0,
@@ -190,6 +205,7 @@ function failover(s,state,now){
 }
 const watch='/tmp/ermini-watch.json';
 function tick(){
+ if(access(dnspref)||trim(readfile(dnsstate)||'')=='checking')dnsrun('check');
  if(access(dir))return {};
  let u=cursor();
  if(u.get('network','erawg','er_auto')!='1'||u.get('network','erawg','disabled')!='0')return {};
@@ -205,6 +221,7 @@ function tick(){
 function apply(a,internal){
  let locked=false;
  try{
+  if(a.op=='dns')return dnsset(a.id);
   expect((index(['save','clear','on','off','mode','select','auto'],a.op)>=0 || (internal && a.op=='next')) && index(['geo','all'],a.mode)>=0,'Неверный режим');
   let p=a.op=='save'?profile(a.conf||''):null;
   expect(mkdir(dir,0700),'Уже выполняется операция');locked=true;

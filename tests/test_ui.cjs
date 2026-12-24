@@ -17,6 +17,7 @@ const c={document:{getElementById:id=>els[id],querySelector:()=>nav,querySelecto
   if(method==='status')reply={...state};
   if(method==='apply'){
    assert.equal(obj,'ermini');
+   if(a.op==='dns')state.dns=a.id;
    if(a.op==='save'){assert.equal(a.conf,'TEST');state.has=true;state.list=[{id:'1',host:'demo',port:'51820'}];state.active='1';state.first='1'}
    else assert.equal(a.conf,'');
    if(a.op==='on'||a.op==='off')state.enabled=a.op==='on';
@@ -30,6 +31,9 @@ vm.createContext(c);
 vm.runInContext(html.split('<script>')[1].split('</script>')[0],c);
 (async()=>{
  await els.login.onsubmit({preventDefault(){},target:els.login});assert.equal(els.panel.hidden,false);
+ for(const m of ['quad9','google','off']){
+  els.dns.value=m;els.dns.onchange();await els.dnsapply.onclick();assert.equal(state.dns,m);assert.equal(state.has,false);
+ }
  els.power.onclick();assert.equal(c.location.hash,'vpn');
  els.conf.value='TEST';await vm.runInContext("act('save')",c);
  assert.equal(els.conf.value,'');assert.equal(state.has,true);

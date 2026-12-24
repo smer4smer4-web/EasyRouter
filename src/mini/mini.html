@@ -46,11 +46,17 @@ textarea{resize:vertical;font:13px monospace}label{font-weight:600;font-size:14p
 <label>Куда направлять трафик устройств<select id="mode"><option value="geo">Россия напрямую, остальное через VPN</option><option value="all">Весь внешний IPv4 через VPN</option></select></label>
 <p>В режиме «Россия напрямую» используются IP-сети из встроенного списка. Местоположение сайта и его сервера может различаться.</p>
 <p>Локальные сети и запросы самого роутера, включая DNS, идут напрямую. При включённом обходе пересылка IPv6 из LAN блокируется. При потере связи с сервером выбранный VPN-трафик остаётся в туннеле.</p>
-<button id="apply">Применить режим</button></article></section>
+<button id="apply">Применить режим</button></article>
+<article><h2>Резервирование DNS</h2>
+<p id="dnsstatus"></p>
+<label>Режим DNS<select id="dns"><option value="off">Без резерва</option><option value="quad9">Авто · Quad9</option><option value="google">Авто · Google DNS</option></select></label>
+<p>Раз в минуту проверяем DNS роутера. При трёх сбоях подряд добавляем резерв через WAN. После двух успешных проверок отключаем его. Повторные проверки через 10 секунд.</p>
+<p>Запросы к резерву идут открыто вне VPN. При переключении ненадолго перезапускаются DNS и DHCP.</p>
+<button id="dnsapply">Применить DNS</button></article></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let sid='',data={},timer,busy=false,editing=false,session=0,revision=0;
+let dnsEditing=false,sid='',data={},timer,busy=false,editing=false,session=0,revision=0;
 const note=t=>$('msg').textContent=t;
 async function rpc(obj,method,args={}){
  const res=await fetch('/ubus',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'call',params:[sid||'0'.repeat(32),obj,method,args]}),signal:AbortSignal.timeout(12000)});
@@ -74,7 +80,7 @@ function route(){view(['home','vpn','routes'].includes(location.hash.slice(1))?l
 window.onhashchange=route;
 document.querySelector('nav').onclick=e=>{const b=e.target.closest('button[data-tab]');if(b)location.hash=b.dataset.tab};
 function wipe(){$('file').value='';$('conf').value=''}
-function exit(){clearInterval(timer);session++;sid='';data={};wipe();editing=false;$('panel').hidden=true;$('login').hidden=false}
+function exit(){dnsEditing=false;clearInterval(timer);session++;sid='';data={};wipe();editing=false;$('panel').hidden=true;$('login').hidden=false}
 function draw(){
  const d=data,up=d.enabled&&d.route&&d.age>=0&&d.age<=210;
  $('state').textContent=d.busy?'Применение…':!d.enabled?'Выключен':up?'Туннель активен':'Нет свежего ответа';
@@ -94,6 +100,10 @@ function draw(){
  for(const id of ['choose','servers','clear'])$(id).hidden=!d.has;
  $('auto').hidden=$('watchinfo').hidden=list.length<2;
  $('auto').textContent=d.auto?'Выключить авторезерв':'Включить авторезерв';
+ const states={primary:'Основные DNS работают',backup:'Резерв подключён',checking:'Идёт проверка…',error:'Проверьте WAN и доступность резерва',unsupported:'Проверьте DNS IPv4 и dnsmasq',off:'Резерв отключён'};
+ if(!dnsEditing)$('dns').value=d.dns||'off';
+ $('dnsstatus').textContent=states[d.dnsstate]||(d.dns&&d.dns!=='off'?'Ожидание проверки':'Резерв отключён');
+ $('dnsapply').disabled=$('dns').disabled=!!(busy||d.busy);
  if(!editing)$('mode').value=d.mode;
  for(const id of ['power','save','clear','apply','choose','auto','servers'])$(id).disabled=!!(busy||d.busy||(id==='save'&&list.length>=5)||(id==='clear'&&d.enabled&&sel.value===d.active));
  const mb=x=>(x/1048576).toFixed(2)+' МиБ';
@@ -145,6 +155,18 @@ $('servers').onchange=draw;
 $('choose').onclick=()=>act('select');
 $('auto').onclick=()=>act('auto');
 $('clear').onclick=()=>{if(confirm('Удалить выбранный профиль с роутера?'))act('clear')};
+$('dns').onchange=()=>dnsEditing=true;
+$('dnsapply').onclick=async()=>{
+ if(busy||data.busy)return;
+ const id=$('dns').value;
+ if(id!=='off'&&!confirm('При сбое разрешить прямые DNS-запросы через WAN вне VPN?'))return;
+ busy=true;revision++;draw();
+ try{
+  const r=await rpc('ermini','apply',{op:'dns',id,conf:'',mode:data.mode});
+  if(!r.ok)throw Error(r.error);
+  dnsEditing=false;data=await rpc('ermini','status');note('Режим DNS сохранён');
+ }catch(e){note(e.message)}finally{busy=false;draw()}
+};
 $('mode').onchange=()=>editing=true;
 $('apply').onclick=()=>{if(!data.has){location.hash='vpn';note('Сначала добавьте профиль.')}else act('mode')};
 $('refresh').onclick=()=>refresh().then(()=>note(errors[data.result]||'')).catch(e=>note(e.message));

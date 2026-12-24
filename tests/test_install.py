@@ -58,11 +58,13 @@ with tempfile.TemporaryDirectory() as td:
  assert 'URL=/easy/' in index.read_text()
  assert 'EasyRouter Mini' in (d/'sandbox/www/easy/index.html').read_text('utf8')
  assert (d/'sandbox/usr/share/rpcd/ucode/ermini').read_bytes()==(d/'mini/ermini.uc').read_bytes()
+ assert (d/'sandbox/usr/libexec/ermini-dns').read_bytes()==(d/'mini/dns.sh').read_bytes()
  first=next((d/'sandbox/root').glob('easy-mini.*'))
  run('action=mini\n')
  assert (d/'sandbox/etc/crontabs/root').read_text().count('ermini tick')==1
  rollback=src.split('mini_mode=0')[0]
  subprocess.run([sh,'-eu'],input=(pre+rollback+'\nsave=./sandbox/root/'+first.name+'\nmini_restore\n').encode(),env=env,cwd=d,check=True)
  assert index.read_text()==sample and not (d/'sandbox/www/easy/index.html').exists()
+ assert not (d/'sandbox/usr/libexec/ermini-dns').exists()
  assert 'ermini tick' not in (d/'sandbox/etc/crontabs/root').read_text()
  print('Mini low flash, check, automatic install, repeat, rollback OK')
